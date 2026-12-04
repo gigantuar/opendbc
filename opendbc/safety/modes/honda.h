@@ -617,6 +617,13 @@ static safety_config honda_bosch_init(uint16_t param) {
     HONDA_NO_ENGINE_DATA_RX_CHECKS(0)
   };
 
+  // The alternate brake message is detected at runtime (0x1BE seen on the powertrain bus), so a no-engine-data
+  // car can have it too: without its check here, 0x1BE never reaches the rx hook and brake_pressed is never set
+  static const RxCheck honda_bosch_radarless_no_engine_data_alt_brake_rx_checks[] = {
+    HONDA_NO_ENGINE_DATA_RX_CHECKS(0)
+    HONDA_ALT_BRAKE_ADDR_CHECK(0)
+  };
+
   // Bosch has powertrain on bus 1, verified 0x1A6 does not exist
   static const RxCheck honda_bosch_pt1_rx_checks[] = {
     HONDA_COMMON_RX_CHECKS(1)
@@ -645,7 +652,11 @@ static safety_config honda_bosch_init(uint16_t param) {
 
   safety_config ret;
   if (safety_setup.honda_no_engine_data_msg && safety_setup.honda_bosch_radarless) {
-    SET_RX_CHECKS(honda_bosch_radarless_no_engine_data_rx_checks, ret);
+    if (safety_setup.honda_alt_brake_msg) {
+      SET_RX_CHECKS(honda_bosch_radarless_no_engine_data_alt_brake_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(honda_bosch_radarless_no_engine_data_rx_checks, ret);
+    }
   } else if (safety_setup.honda_bosch_radarless || safety_setup.honda_bosch_canfd) {
     if (safety_setup.honda_alt_brake_msg) {
       SET_RX_CHECKS(honda_bosch_pt0_alt_brake_rx_checks, ret);

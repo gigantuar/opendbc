@@ -882,53 +882,10 @@ class TestHondaBoschRadarlessSafetyBase(TestHondaBoschSafetyBase):
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
 
 
-class TestHondaBoschRadarlessSafety(HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase):
+class HondaNoEngineDataMsgBase(HondaBase):
   """
-    Covers the Honda Bosch Radarless safety mode with stock longitudinal
+    Radarless Bosch without ENGINE_DATA (Integra): vehicle_moving comes from the ABS_SENSOR wheel counts
   """
-  SAFETY_PARAM = HondaSafetyFlags.RADARLESS
-class TestHondaBoschRadarlessAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase, TestHondaBoschAltBrakeSafetyBase):
-  """
-    Covers the Honda Bosch Radarless safety mode with stock longitudinal and an alternate brake message
-  """
-  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.ALT_BRAKE
-class TestHondaBoschRadarlessLongSafety(common.LongitudinalAccelSafetyTest, HondaButtonEnableBase,
-                                        TestHondaBoschRadarlessSafetyBase):
-  """
-    Covers the Honda Bosch Radarless safety mode with longitudinal control
-  """
-  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG
-
-  TX_MSGS = [[0xE4, 0], [0x33D, 0], [0x1C8, 0], [0x30C, 0], [0x296, 2], [0x6CD5554, 0], [0xF31AA54, 0], [0x6CD5557, 0]]
-  FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x33D, 0x1C8, 0x30C, 0x6CD5554, 0xF31AA54, 0x6CD5557]}
-  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1C8, 0x30C, 0x33D, 0x6CD5554, 0xF31AA54, 0x6CD5557)}
-
-  def _accel_msg(self, accel):
-    values = {
-      "ACCEL_COMMAND": accel,
-    }
-    return self.packer.make_can_msg_safety("ACC_CONTROL", self.PT_BUS, values)
-
-  def test_block_aeb(self):
-    for controls_allowed in [True, False]:
-      self.safety.set_controls_allowed(controls_allowed)
-      for aeb_signals in ({"AEB_STATUS": 1}, {"AEB_PREPARE": 1}, {"AEB_BRAKING": 1}):
-        values = {"ACCEL_COMMAND": 0, **aeb_signals}
-        msg = self.packer.make_can_msg_safety("ACC_CONTROL", self.PT_BUS, values)
-        self.assertFalse(self._tx(msg), msg=aeb_signals)
-      self.assertTrue(self._tx(self._accel_msg(0)))
-
-  # Longitudinal doesn't need to send buttons
-  def test_spam_cancel_safety_check(self):
-    pass
-
-
-class TestHondaBoschRadarlessLongNoEngineDataMsgSafety(TestHondaBoschRadarlessLongSafety):
-  """
-    Covers the Honda Bosch Radarless safety mode with longitudinal control and no engine_data message
-  """
-
-  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.NO_ENGINE_DATA_MSG
 
   # ABS_SENSOR values increase with movement. Change in sum of units per message approximates units of XMISSION_SPEED.
   def _speed_msg(self, speed):
@@ -974,6 +931,73 @@ class TestHondaBoschRadarlessLongNoEngineDataMsgSafety(TestHondaBoschRadarlessLo
       self.assertTrue(self.safety.get_vehicle_moving(), f"{wheel=}")
       self._rx(self._abs_msg(*counts, counter=3))
       self.assertFalse(self.safety.get_vehicle_moving(), f"{wheel=}")
+
+
+class TestHondaBoschRadarlessSafety(HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase):
+  """
+    Covers the Honda Bosch Radarless safety mode with stock longitudinal
+  """
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS
+class TestHondaBoschRadarlessAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase, TestHondaBoschAltBrakeSafetyBase):
+  """
+    Covers the Honda Bosch Radarless safety mode with stock longitudinal and an alternate brake message
+  """
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.ALT_BRAKE
+class TestHondaBoschRadarlessNoEngineDataMsgSafety(HondaNoEngineDataMsgBase, HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase):
+  """
+    Covers the Honda Bosch Radarless safety mode with stock longitudinal and no engine_data message (Integra)
+  """
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.NO_ENGINE_DATA_MSG
+
+
+class TestHondaBoschRadarlessNoEngineDataMsgAltBrakeSafety(HondaNoEngineDataMsgBase, HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase,
+                                                           TestHondaBoschAltBrakeSafetyBase):
+  """
+    Covers the Honda Bosch Radarless safety mode with stock longitudinal, no engine_data message and the alternate
+    brake message. The alternate brake is detected at runtime (0x1BE on the powertrain bus), so it can combine with
+    the no-engine-data checks and the brake pedal must still be seen
+  """
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.NO_ENGINE_DATA_MSG | HondaSafetyFlags.ALT_BRAKE
+
+
+class TestHondaBoschRadarlessLongSafety(common.LongitudinalAccelSafetyTest, HondaButtonEnableBase,
+                                        TestHondaBoschRadarlessSafetyBase):
+  """
+    Covers the Honda Bosch Radarless safety mode with longitudinal control
+  """
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG
+
+  TX_MSGS = [[0xE4, 0], [0x33D, 0], [0x1C8, 0], [0x30C, 0], [0x296, 2], [0x6CD5554, 0], [0xF31AA54, 0], [0x6CD5557, 0]]
+  FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x33D, 0x1C8, 0x30C, 0x6CD5554, 0xF31AA54, 0x6CD5557]}
+  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1C8, 0x30C, 0x33D, 0x6CD5554, 0xF31AA54, 0x6CD5557)}
+
+  def _accel_msg(self, accel):
+    values = {
+      "ACCEL_COMMAND": accel,
+    }
+    return self.packer.make_can_msg_safety("ACC_CONTROL", self.PT_BUS, values)
+
+  def test_block_aeb(self):
+    for controls_allowed in [True, False]:
+      self.safety.set_controls_allowed(controls_allowed)
+      for aeb_signals in ({"AEB_STATUS": 1}, {"AEB_PREPARE": 1}, {"AEB_BRAKING": 1}):
+        values = {"ACCEL_COMMAND": 0, **aeb_signals}
+        msg = self.packer.make_can_msg_safety("ACC_CONTROL", self.PT_BUS, values)
+        self.assertFalse(self._tx(msg), msg=aeb_signals)
+      self.assertTrue(self._tx(self._accel_msg(0)))
+
+  # Longitudinal doesn't need to send buttons
+  def test_spam_cancel_safety_check(self):
+    pass
+
+
+class TestHondaBoschRadarlessLongNoEngineDataMsgSafety(HondaNoEngineDataMsgBase, TestHondaBoschRadarlessLongSafety):
+  """
+    Covers the Honda Bosch Radarless safety mode with longitudinal control and no engine_data message
+  """
+
+  SAFETY_PARAM = HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.NO_ENGINE_DATA_MSG
+
 
 class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
   """Base class for CANFD Honda Bosch"""
