@@ -356,6 +356,23 @@ typedef struct {
   // sunnypilot
   int gas_interceptor_prev;
 
+  // sunnypilot Honda (mvl-boston): kept in the state so both redundant copies see the same history
+  // last Nidec BRAKE_COMMAND brake value that was passed to the bus (not the last one requested)
+  uint32_t honda_nidec_brake_tx_prev;
+  // one-shot: after a brake frame passes while longitudinal is allowed, the next violating 0x1FA may
+  // pass once at any brake value while longitudinal is no longer allowed (gas-override skew, cancel,
+  // brake/steer disengage before carcontroller catches up).
+  bool honda_nidec_brake_release_grace;
+  // ABS_SENSOR wheel counters, for vehicle_moving on cars without ENGINE_DATA (Integra)
+  uint8_t honda_abs_prev_fl;
+  uint8_t honda_abs_prev_fr;
+  uint8_t honda_abs_prev_rl;
+  uint8_t honda_abs_prev_rr;
+  uint8_t honda_abs_prev_counter_checksum;
+  // counts down on each stock SCM_BUTTONS rx, topped up on each OP SCM_BUTTONS tx to the camera:
+  // the stock buttons are only blocked from forwarding while OP's replacement stream is actually flowing
+  uint8_t honda_op_buttons_fresh;
+
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;
   MADSState m_mads_state;
@@ -418,6 +435,8 @@ typedef struct {
   bool gm_non_acc;
 
   bool honda_nidec_hybrid;
+  bool honda_stock_longitudinal;   // Nidec: factory longitudinal, openpilot sends no gas/brake (mvl-boston)
+  bool honda_no_engine_data_msg;   // radarless without ENGINE_DATA (Integra): ABS_SENSOR for vehicle_moving (mvl-boston)
 
   bool hyundai_escc;
   bool hyundai_longitudinal_main_cruise_toggleable;
