@@ -918,7 +918,7 @@ class HondaNoEngineDataMsgBase(HondaBase):
 
   def test_abs_sensor_each_wheel(self):
     # any one wheel's count changing means moving, no change means stopped, and a repeated frame
-    # (same COUNTER) is ignored whatever its counts
+    # (same counts and same COUNTER) is ignored
     counts = [10, 20, 30, 40]
     for wheel in range(4):
       self._rx(self._abs_msg(*counts, counter=0))
@@ -931,6 +931,10 @@ class HondaNoEngineDataMsgBase(HondaBase):
       self.assertTrue(self.safety.get_vehicle_moving(), f"{wheel=}")
       self._rx(self._abs_msg(*counts, counter=3))
       self.assertFalse(self.safety.get_vehicle_moving(), f"{wheel=}")
+      # changed counts with the same COUNTER (frames lost in a multiple of 4) aren't a repeat: moving
+      counts[wheel] += 1
+      self._rx(self._abs_msg(*counts, counter=3))
+      self.assertTrue(self.safety.get_vehicle_moving(), f"{wheel=}")
 
 
 class TestHondaBoschRadarlessSafety(HondaPcmEnableBase, TestHondaBoschRadarlessSafetyBase):

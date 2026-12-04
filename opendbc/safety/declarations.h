@@ -368,7 +368,7 @@ typedef struct {
   uint8_t honda_abs_prev_fr;
   uint8_t honda_abs_prev_rl;
   uint8_t honda_abs_prev_rr;
-  uint8_t honda_abs_prev_counter_checksum;
+  uint8_t honda_abs_prev_counter;
   // counts down on each stock SCM_BUTTONS rx, topped up on each OP SCM_BUTTONS tx to the camera:
   // the stock buttons are only blocked from forwarding while OP's replacement stream is actually flowing
   uint8_t honda_op_buttons_fresh;

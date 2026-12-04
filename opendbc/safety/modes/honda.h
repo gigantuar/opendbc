@@ -90,18 +90,20 @@ static void honda_rx_hook(const CANPacket_t *msg) {
 
   // sample speed - 0x158 used for all supported Hondas except Integra (use 0x20E abs_sensor message)
   if (safety_setup.honda_no_engine_data_msg && (msg->addr == 0x20EU)) {
-    // a repeated frame carries the same COUNTER (bits 60-61). The CHECKSUM and bits 62-63 are left out so the
-    // state depends only on signal values (the checksum covers bits outside the signals)
-    const uint8_t counter_checksum = (msg->data[7] >> 4) & 0x3U;
-    if (counter_checksum != safety.honda_abs_prev_counter_checksum) {  // occasionally car sends repeated abs_sensor messages, need to ignore
-      safety.vehicle_moving = (msg->data[0] != safety.honda_abs_prev_fl) || (msg->data[1] != safety.honda_abs_prev_fr) ||
-                              (msg->data[2] != safety.honda_abs_prev_rl) || (msg->data[3] != safety.honda_abs_prev_rr);
+    // moving: any wheel count changed since the previous frame. The car occasionally repeats an ABS_SENSOR frame,
+    // which must be ignored: a repeat has the same wheel counts and the same COUNTER (bits 60-61). Only signal bits
+    // are read; the CHECKSUM and bits 62-63 are left out (the checksum covers bits outside the signals)
+    const uint8_t counter = (msg->data[7] >> 4) & 0x3U;
+    const bool wheels_changed = (msg->data[0] != safety.honda_abs_prev_fl) || (msg->data[1] != safety.honda_abs_prev_fr) ||
+                                (msg->data[2] != safety.honda_abs_prev_rl) || (msg->data[3] != safety.honda_abs_prev_rr);
+    if (wheels_changed || (counter != safety.honda_abs_prev_counter)) {
+      safety.vehicle_moving = wheels_changed;
     }
     safety.honda_abs_prev_fl = msg->data[0];
     safety.honda_abs_prev_fr = msg->data[1];
     safety.honda_abs_prev_rl = msg->data[2];
     safety.honda_abs_prev_rr = msg->data[3];
-    safety.honda_abs_prev_counter_checksum = counter_checksum;
+    safety.honda_abs_prev_counter = counter;
   } else if (msg->addr == 0x158U) {
     safety.vehicle_moving = (msg->data[0] | msg->data[1]) != 0U;
   } else {
@@ -639,7 +641,7 @@ static safety_config honda_bosch_init(uint16_t param) {
   safety_setup.honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);
   safety_setup.honda_no_engine_data_msg = GET_FLAG(param, HONDA_PARAM_NO_ENGINE_DATA_MSG);
   // the state is zeroed before init; 0xFF so the first ABS_SENSOR frame is never treated as a repeat
-  safety.honda_abs_prev_counter_checksum = 0xFFU;
+  safety.honda_abs_prev_counter = 0xFFU;
   // Checking for alternate brake override from safety parameter
   safety_setup.honda_alt_brake_msg = GET_FLAG(param, HONDA_PARAM_ALT_BRAKE);
   safety_setup.honda_stock_longitudinal = false;
