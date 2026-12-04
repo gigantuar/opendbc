@@ -12,7 +12,8 @@ from opendbc.safety.tests.gas_interceptor_common import GasInterceptorSafetyTest
 
 from opendbc.sunnypilot.car.honda.values_ext import HondaSafetyFlagsSP
 
-HONDA_N_COMMON_TX_MSGS = [[0xE4, 0], [0x194, 0], [0x1FA, 0], [0x30C, 0], [0x33D, 0]]
+# 0x1A6 (SCM_BUTTONS): cancel while disengaged, any button while engaged; not on the RLX steer-bus bridge list
+HONDA_N_COMMON_TX_MSGS = [[0xE4, 0], [0x194, 0], [0x1FA, 0], [0x30C, 0], [0x33D, 0], [0x1A6, 0]]
 class Btn:
   NONE = 0
   MAIN = 1
@@ -265,6 +266,21 @@ class TestHondaNidecSafetyBase(HondaBase):
     # Used to control ACC on Nidec without pedal
     values = {"PCM_GAS": pcm_gas, "PCM_SPEED": pcm_speed}
     return self.packer.make_can_msg_safety("ACC_HUD", 0, values)
+
+  def _scm_buttons_1a6_msg(self, buttons):
+    # SCM_BUTTONS at 0x1A6 (the ILX layout), whatever address this class's DBC gives SCM_BUTTONS
+    packer = common.CANPackerSafety("acura_ilx_2016_can_generated")
+    return packer.make_can_msg_safety("SCM_BUTTONS", 0, {"CRUISE_BUTTONS": buttons})
+
+  def test_spam_cancel_safety_check(self):
+    # openpilot may send SCM_BUTTONS (0x1A6, bus 0) on Nidec, but only the cancel button while disengaged,
+    # lateral-only (MADS) included, so it can never engage the stock cruise by itself; any button once engaged
+    for controls_allowed, lateral in ((False, False), (False, True), (True, False)):
+      self.safety.set_controls_allowed(controls_allowed)
+      self.safety.set_controls_allowed_lateral(lateral)
+      for btn in (Btn.NONE, Btn.MAIN, Btn.CANCEL, Btn.SET, Btn.RESUME):
+        allowed = controls_allowed or btn == Btn.CANCEL
+        self.assertEqual(allowed, self._tx(self._scm_buttons_1a6_msg(btn)), f"{controls_allowed=} {lateral=} {btn=}")
 
   def _driver_gas_on(self):
     self._rx(self._user_gas_msg(1))
@@ -571,7 +587,7 @@ class TestHondaNidecAltGasInterceptorSafety(GasInterceptorSafetyTest, HondaButto
 
 
 class TestHondaNidecStockLongitudinalSafety(HondaPcmEnableBase, TestHondaNidecSafetyBase):
-  TX_MSGS = [[0xE4, 0], [0x194, 0], [0x33D, 0], [0x296, 0]]
+  TX_MSGS = [[0xE4, 0], [0x194, 0], [0x33D, 0], [0x1A6, 0]]
   FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x194, 0x33D]}
   RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x194, 0x33D)}
 
@@ -641,6 +657,7 @@ class TestHondaNidecPcmRlxBridgeSafety(TestHondaNidecPcmAltSafety):
   DBC = "acura_rlx_2017_can_generated"
   SAFETY_PARAM = HondaSafetyFlags.NIDEC_ALT | HondaSafetyFlags.RLX_STEER_BRIDGE
 
+  TX_MSGS = [[0xE4, 0], [0x194, 0], [0x1FA, 0], [0x30C, 0], [0x33D, 0]]
   FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x194, 0x30C]}
   RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x194, 0x30C)}
 
@@ -661,6 +678,13 @@ class TestHondaNidecPcmRlxBridgeSafety(TestHondaNidecPcmAltSafety):
     values = {"LKAS_PROBLEM": lkas_problem, "COUNTER": self.cnt_lkas_hud % 4}
     self.__class__.cnt_lkas_hud += 1
     return self.packer.make_can_msg_safety("LKAS_HUD", bus, values)
+
+  def test_spam_cancel_safety_check(self):
+    # the bridge's allow-list has no SCM_BUTTONS: 0x1A6 is blocked in every state
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for btn in (Btn.NONE, Btn.CANCEL, Btn.RESUME):
+        self.assertFalse(self._tx(self._scm_buttons_1a6_msg(btn)), f"{controls_allowed=} {btn=}")
 
   def test_steer_safety_check(self):
     # the RLX's 4 byte STEERING_CONTROL only has a 12 bit torque field
@@ -1088,9 +1112,15 @@ class TestHondaBoschCANFDLongSafety(TestHondaBoschLongSafety, TestHondaBoschCANF
   STEER_BUS = 0
   BUTTONS_BUS = 0
 
-  TX_MSGS = [[0xE4, 0], [0x1DF, 0], [0x1EF, 0], [0x30C, 0], [0x33D, 0], [0x39F, 0], [0x296, 2], [0x18DAB0F1, 0], [0x310, 0], [0x310, 2]]
-  FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x1DF, 0x33D]}
-  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1DF, 0x33D)}  # STEERING_CONTROL / ACC_CONTROL / LKAS_HUD
+  # radar look-alikes (RADAR_HUD_CANFD, LANE_PATH_B, HUD_OBJECTS_B, RADAR_LEAD2, RADAR_LEAD, BOSCH_SUPPLEMENTAL_CANFD)
+  # go to both the powertrain and the camera bus
+  RADAR_LOOKALIKES = [0x310, 0x6CD5558, 0x6CD5559, 0xF31AA52, 0xF31AA5C, 0x1A45AA4E]
+  TX_MSGS = [[0xE4, 0], [0x1DF, 0], [0x1EF, 0], [0x30C, 0], [0x33D, 0], [0x296, 2], [0x18DAB0F1, 0],
+             *[[addr, bus] for addr in RADAR_LOOKALIKES for bus in (0, 2)]]
+  # LANE_PATH_B and RADAR_LEAD are relay-checked on both buses: the radar's own copies stay off the camera bus
+  FWD_BLACKLISTED_ADDRS = {0: [0x6CD5558, 0xF31AA5C], 2: [0xE4, 0x1DF, 0x33D, 0x6CD5558, 0xF31AA5C]}
+  # STEERING_CONTROL / ACC_CONTROL / LKAS_HUD, and the relay-checked radar look-alikes on either bus
+  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1DF, 0x33D, 0x6CD5558, 0xF31AA5C), 2: (0x6CD5558, 0xF31AA5C)}
 
   SAFETY_PARAM = HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.BOSCH_LONG
 
