@@ -6,7 +6,16 @@ from collections import deque
 from queue import Empty, Queue
 
 import numpy as np
-from openpilot.common.params import Params
+try:
+  from openpilot.common.params import Params
+except ModuleNotFoundError as e:
+  # opendbc without openpilot (its own tests and CI): see params_fallback.py. Only a missing
+  # openpilot package falls back; any other import failure is raised, including a missing
+  # openpilot.common or openpilot.common.params inside an installed openpilot (a broken or moved
+  # settings store must fail loudly on a device, not run on the stand-in).
+  if e.name != "openpilot":
+    raise
+  from opendbc.car.honda.params_fallback import Params  # type: ignore[assignment]
 from opendbc.car.common.conversions import Conversions as CV
 
 from opendbc.can import CANPacker
