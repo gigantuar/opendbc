@@ -372,6 +372,12 @@ typedef struct {
   // counts down on each stock SCM_BUTTONS rx, topped up on each OP SCM_BUTTONS tx to the camera:
   // the stock buttons are only blocked from forwarding while OP's replacement stream is actually flowing
   uint8_t honda_op_buttons_fresh;
+  // CAN FD LKAS filter: the car's last two valid SCM_BUTTONS (bytes 0-3 packed, byte 0 highest) and whether each
+  // has been seen. While not engaged, OP's SCM_BUTTONS to the camera must copy one of them, minus an LKAS press
+  uint32_t honda_stock_buttons;
+  uint32_t honda_stock_buttons_prev;
+  bool honda_stock_buttons_valid;
+  bool honda_stock_buttons_prev_valid;
 
   // MADS, see sunnypilot/mads.h
   ButtonState mads_button_press;

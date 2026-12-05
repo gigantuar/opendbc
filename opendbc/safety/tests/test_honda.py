@@ -905,6 +905,18 @@ class TestHondaBoschRadarlessSafetyBase(TestHondaBoschSafetyBase):
       self._rx(self._button_msg(Btn.NONE, main_on=True))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
 
+  def test_buttons_copy_not_on_radarless(self):
+    # the LKAS filter is CAN FD only: radarless keeps the engaged-only takeover, and keeps no stock frames
+    self._rx(self._button_msg(Btn.NONE))
+    self._rx(self._button_msg(Btn.NONE))
+    self.assertFalse(self.safety.safety_a.state.honda_stock_buttons_valid)
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._button_msg(Btn.NONE, bus=2)))
+    # a disengaged cancel still keeps the radarless stream fresh, as before
+    self.assertTrue(self._tx(self._button_msg(Btn.CANCEL, bus=2)))
+    self.assertEqual(10, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+
 
 class HondaNoEngineDataMsgBase(HondaBase):
   """
@@ -1039,26 +1051,183 @@ class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
   FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x33D]}
   RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x33D)}
 
+  # LKAS filter: OP sends the camera a copy of the driver's SCM_BUTTONS with any LKAS press left out, engaged or
+  # not. While not engaged, only an exact copy of one of the car's last two frames is allowed (besides cancel)
+
+  cnt_scm_buttons = 0
+
+  def _scm_buttons_msg(self, buttons=Btn.NONE, setting=0, ambient=130, ones=1, bus=0):
+    values = {"CRUISE_BUTTONS": buttons, "CRUISE_SETTING": setting, "AMBIENT_LIGHT_MAYBE": ambient, "ONES_BOH": ones}
+    if bus == self.PT_BUS:
+      # the car's frames keep their own counter sequence, whatever OP sends in between
+      values["COUNTER"] = self.__class__.cnt_scm_buttons % 4
+      self.__class__.cnt_scm_buttons += 1
+    return self.packer.make_can_msg_safety("SCM_BUTTONS", bus, values)
+
+  def _tx_copy(self, **values):
+    # a frame from OP to the camera while not engaged
+    self.safety.set_controls_allowed(False)
+    return self._tx(self._scm_buttons_msg(bus=2, **values))
+
   def test_buttons_fwd(self):
-    # SCM_BUTTONS (0x296) forwards to the camera unless OP's replacement button stream is flowing
-    # (engaged + a recent OP SCM_BUTTONS tx on the camera bus); see the radarless variant of this test
+    # SCM_BUTTONS (0x296) forwards to the camera unless OP's replacement button stream is flowing, engaged or not
+    # (the LKAS filter); see the radarless variant of this test for the engaged-only takeover
     self.safety.set_controls_allowed(True)
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
 
     self.assertTrue(self._tx(self._button_msg(Btn.NONE, bus=2)))
     self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
 
+    # still blocked once disengaged, while the stream is fresh
     self.safety.set_controls_allowed(False)
-    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
 
     # each stock SCM_BUTTONS from the car ages OP's stream by one: still blocked on the last tick, forwarded after it
-    self.safety.set_controls_allowed(True)
     for _ in range(9):
       self._rx(self._button_msg(Btn.NONE, main_on=True))
     self.assertEqual(1, self.safety.safety_a.state.honda_op_buttons_fresh)
     self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
     self._rx(self._button_msg(Btn.NONE, main_on=True))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+
+    # a copy while not engaged starts the block again, with main cruise off too
+    self._rx(self._acc_state_msg(False))
+    self._rx(self._scm_buttons_msg())
+    self.assertTrue(self._tx_copy())
+    self.assertEqual(10, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+
+  def test_stock_buttons_state(self):
+    # the car's last two frames are kept, signal bits only: counter and checksum don't count
+    state = self.safety.safety_a.state
+    self.assertFalse(state.honda_stock_buttons_valid)
+    self.assertFalse(state.honda_stock_buttons_prev_valid)
+    self._rx(self._scm_buttons_msg(Btn.SET, setting=3, ambient=0x55))
+    self.assertTrue(state.honda_stock_buttons_valid)
+    self.assertFalse(state.honda_stock_buttons_prev_valid)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons)
+    self._rx(self._scm_buttons_msg(Btn.SET, setting=3, ambient=0x55))
+    self.assertTrue(state.honda_stock_buttons_prev_valid)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons_prev)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons)
+    self._rx(self._scm_buttons_msg(ones=0))
+    self.assertEqual(0x6C005580, state.honda_stock_buttons_prev)
+    self.assertEqual(0x00008200, state.honda_stock_buttons)
+
+  def test_stock_buttons_only_from_0x296(self):
+    # the buttons rx check also accepts Nidec's 0x1A6 SCM_BUTTONS (8 bytes): such a frame is never kept for the copy
+    ilx_packer = common.CANPackerSafety("acura_ilx_2016_can_generated")
+    self.assertTrue(self._rx(ilx_packer.make_can_msg_safety("SCM_BUTTONS", self.PT_BUS, {"CRUISE_BUTTONS": Btn.NONE})))
+    self.assertFalse(self.safety.safety_a.state.honda_stock_buttons_valid)
+    self.assertFalse(self._tx_copy(ambient=0, ones=0))
+
+  def test_buttons_copy_needs_stock_frame(self):
+    # before a frame from the car has been seen (e.g. after a mode change), nothing is a copy: only cancel
+    self.assertFalse(self._tx_copy())
+    self.assertFalse(self._tx_copy(ambient=0, ones=0))
+    self.assertTrue(self._tx_copy(buttons=Btn.CANCEL))
+    self.assertEqual(0, self.safety.safety_a.state.honda_op_buttons_fresh)
+
+  def test_buttons_copy_tx(self):
+    # an exact copy of what the driver is pressing is allowed; anything else isn't
+    for buttons in (Btn.NONE, Btn.MAIN, Btn.CANCEL, Btn.SET, Btn.RESUME, 5, 6, 7):
+      for setting in (0, 2, 3):
+        for ambient in (0, 127, 130, 255):
+          with self.subTest(buttons=buttons, setting=setting, ambient=ambient):
+            self._reset_safety_hooks()
+            self._rx(self._scm_buttons_msg(buttons, setting, ambient))
+            self._rx(self._scm_buttons_msg(buttons, setting, ambient))
+            self.assertTrue(self._tx_copy(buttons=buttons, setting=setting, ambient=ambient))
+            for other in range(8):
+              if other not in (buttons, Btn.CANCEL):
+                self.assertFalse(self._tx_copy(buttons=other, setting=setting, ambient=ambient))
+            for other in range(4):
+              if other != setting:
+                self.assertEqual(buttons == Btn.CANCEL, self._tx_copy(buttons=buttons, setting=other, ambient=ambient))
+            for other in (ambient ^ 0x01, ambient ^ 0x80):
+              self.assertEqual(buttons == Btn.CANCEL, self._tx_copy(buttons=buttons, setting=setting, ambient=other))
+            self.assertEqual(buttons == Btn.CANCEL, self._tx_copy(buttons=buttons, setting=setting, ambient=ambient, ones=0))
+
+  def test_buttons_copy_lkas_left_out(self):
+    # the driver's LKAS press (CRUISE_SETTING 1) is the one thing a copy leaves out; OP never sends it while not engaged
+    for buttons in (Btn.NONE, Btn.SET):
+      self._reset_safety_hooks()
+      self._rx(self._scm_buttons_msg(buttons, setting=1))
+      self.assertTrue(self._tx_copy(buttons=buttons, setting=0))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=1))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=2))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=3))
+    # not pressed by the driver: LKAS in a copy is refused too
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg())
+    self.assertFalse(self._tx_copy(setting=1))
+    # engaged: any button frame, including the LKAS-button takeover's presses that turn stock LKAS off
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._scm_buttons_msg(setting=1, bus=2)))
+
+  def test_buttons_copy_trails_by_one(self):
+    # OP's copy can trail the car by one frame: a copy of the previous frame is allowed, one from two frames back isn't
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg(Btn.SET))
+    self.assertTrue(self._tx_copy(buttons=Btn.SET))
+    self.assertTrue(self._tx_copy())
+    self._rx(self._scm_buttons_msg(ambient=131))
+    self.assertTrue(self._tx_copy(ambient=131))
+    self.assertTrue(self._tx_copy(buttons=Btn.SET))
+    self.assertFalse(self._tx_copy())
+    self._rx(self._scm_buttons_msg(ambient=131))
+    self.assertTrue(self._tx_copy(ambient=131))
+    self.assertFalse(self._tx_copy(buttons=Btn.SET))
+
+  def test_buttons_copy_unnamed_bits(self):
+    # bits no signal covers: the car's are 0, and a copy must leave them 0. Changing any other bit of a copy (but
+    # COUNTER and CHECKSUM, byte 3 bits 5-0) makes it no longer a copy
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg())
+    msg = self._scm_buttons_msg(bus=2)  # keep the packet alive while reading its data
+    dat = bytes(msg[0].data)[:4]
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(libsafety_py.make_CANPacket(0x296, 2, dat)))
+    for byte in range(4):
+      for bit in range(8):
+        noisy = bytearray(dat)
+        noisy[byte] ^= 1 << bit
+        counter_or_checksum = byte == 3 and bit < 6
+        bare_cancel = (noisy[0] >> 5) == Btn.CANCEL  # not a copy, but cancel is allowed anyway
+        self.assertEqual(counter_or_checksum or bare_cancel, self._tx(libsafety_py.make_CANPacket(0x296, 2, bytes(noisy))),
+                         f"{byte=} {bit=}")
+
+  def test_buttons_copy_freshness(self):
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg())
+    # not engaged: a bare cancel is still allowed, but only a copy keeps the stock buttons blocked
+    self.assertTrue(self._tx_copy(buttons=Btn.CANCEL))
+    self.assertEqual(0, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertFalse(self._tx_copy(buttons=Btn.SET))
+    self.assertEqual(0, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertTrue(self._tx_copy())
+    self.assertEqual(10, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    # a copy to the car side (bus 0) is a different message: not allowed as a copy, and no top-up
+    self._rx(self._scm_buttons_msg())
+    self.assertFalse(self._tx(self._scm_buttons_msg(bus=0)))
+    self.assertEqual(9, self.safety.safety_a.state.honda_op_buttons_fresh)
+    # OP stuck on a stale copy: once the driver's frames change, it's refused and the block runs out
+    self._rx(self._scm_buttons_msg(ambient=10))
+    self._rx(self._scm_buttons_msg(ambient=10))
+    for _ in range(6):
+      self.assertFalse(self._tx_copy())
+      self._rx(self._scm_buttons_msg(ambient=10))
+    self.assertEqual(1, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self._rx(self._scm_buttons_msg(ambient=10))
+    self.assertEqual(0, self.safety.safety_a.state.honda_op_buttons_fresh)
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+    # engaged: any frame to the camera keeps the block going, as before the LKAS filter
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._scm_buttons_msg(Btn.SET, ambient=1, bus=2)))
+    self.assertEqual(10, self.safety.safety_a.state.honda_op_buttons_fresh)
 
   def test_buttons_takeover_scope(self):
     # with OP's button stream fresh, only SCM_BUTTONS from the car (bus 0) is blocked: other
