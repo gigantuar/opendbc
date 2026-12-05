@@ -88,6 +88,10 @@ class CarState(CarStateBase, CarStateExt):
     self.radar_50hz_tick = False
 
     self.scm_ambient_light = 0
+    # CAN FD LKAS filter (see carcontroller): SCM_BUTTONS' always-set bit, echoed on the camera's copy, and
+    # whether a valid SCM_BUTTONS has arrived yet (until then there's nothing to copy, and the panda allows no copy)
+    self.scm_ones_boh = 0
+    self.scm_buttons_seen = False
     # CAN FD deferred radar disable (see carcontroller): the stock radar is assumed alive until it has
     # been silent for a few frames, and the relay is detected open once the camera's STEERING_CONTROL
     # stops being physically visible on the PT bus.
@@ -130,6 +134,9 @@ class CarState(CarStateBase, CarStateExt):
       # The camera consumes SCM_BUTTONS content beyond the buttons (losing/zeroing this byte raises an
       # adaptive high beam error), so it must be echoed on frames sent in the SCM's place.
       self.scm_ambient_light = cp.vl["SCM_BUTTONS"]["AMBIENT_LIGHT_MAYBE"]
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      self.scm_ones_boh = cp.vl["SCM_BUTTONS"]["ONES_BOH"]
+      self.scm_buttons_seen = self.scm_buttons_seen or len(cp.vl_all["SCM_BUTTONS"]["CRUISE_BUTTONS"]) > 0
 
     # used for car hud message
     # TODO: find CAR_SPEED for HONDA_ODYSSEY_TWN or use ACC_HUD w/ detection

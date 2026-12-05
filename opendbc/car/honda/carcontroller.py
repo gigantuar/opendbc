@@ -304,6 +304,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
     EpsModCarController.__init__(self, CP, CP_SP)
     self.packer = CANPacker(dbc_names[Bus.pt])
+    # CAN FD LKAS filter: the camera's SCM_BUTTONS copy has a packer of its own, so its COUNTER runs on whatever
+    # openpilot sends the car (cancel, resume, ICBM) and the copy never has to pause
+    self.camera_buttons_packer = CANPacker(dbc_names[Bus.pt])
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.hud_object_author = hud_objects.HudObjectAuthor()
@@ -503,6 +506,20 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       "55": 1.0 if (Params().get("HondaLatAccelFactor55Params") is None) else Params().get("HondaLatAccelFactor55Params"),
       "60": 1.0 if (Params().get("HondaLatAccelFactor60Params") is None) else Params().get("HondaLatAccelFactor60Params")
     }
+
+  def camera_cruise_setting(self, CS):
+    # CRUISE_SETTING for OP's SCM_BUTTONS to the camera while engaged: three LKAS presses when the camera reports stock
+    # LKAS on (retried every 500 frames while it stays on), otherwise the driver's setting with an LKAS press left out
+    if self.lkas_button_send_remaining == 0 and CS.lkas_hud["LKAS_READY"] and self.frame >= self.last_lkas_button_frame + 500:
+      self.lkas_button_send_remaining = 3
+
+    if self.lkas_button_send_remaining > 0:
+      self.last_lkas_button_frame = self.frame
+      self.lkas_button_send_remaining -= 1
+      return CruiseSettings.LKAS
+    if CS.cruise_setting == CruiseSettings.LKAS:
+      return 0  # block driver's LKAS button press
+    return CS.cruise_setting
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
@@ -1395,21 +1412,23 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # driver's LKAS button from reaching the camera by taking over SCM_BUTTONS on the camera bus while engaged
     # (panda blocks the forwarded stock SCM_BUTTONS when engaged; the standard button spamming isn't reliably
     # accepted by the camera).
-    if self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD) and CC.enabled and self.frame % 4 == 0 and \
-        not pcm_cancel_cmd and not CC.cruiseControl.resume:
-      if self.lkas_button_send_remaining == 0 and CS.lkas_hud["LKAS_READY"] and self.frame >= self.last_lkas_button_frame + 500:
-        self.lkas_button_send_remaining = 3
-
-      if self.lkas_button_send_remaining > 0:
-        self.last_lkas_button_frame = self.frame
-        self.lkas_button_send_remaining -= 1
-        cruise_setting = CruiseSettings.LKAS
-      elif CS.cruise_setting == CruiseSettings.LKAS:
-        cruise_setting = 0  # block driver's LKAS button press
-      else:
-        cruise_setting = CS.cruise_setting
-
-      can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CS.cruise_buttons, cruise_setting,
+    # CAN FD (the LKAS filter): the takeover runs at all times, engaged or not, main cruise on or off, so the
+    # camera never sees the LKAS button and stock LKAS stays in its start-up off state. While not engaged the copy is
+    # exactly the driver's frame minus an LKAS press, which is all the panda allows then. The three LKAS presses that
+    # turn stock LKAS off stay as a recovery while engaged; with the filter they only fire if stock LKAS was switched
+    # on before openpilot started.
+    takeover = CC.enabled and not pcm_cancel_cmd and not CC.cruiseControl.resume
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      if not takeover:
+        self.lkas_button_send_remaining = 0  # a recovery press cut short isn't finished later, unchecked
+      if self.frame % 4 == 0 and CS.scm_buttons_seen:
+        cruise_setting = self.camera_cruise_setting(CS) if takeover else \
+                         (0 if CS.cruise_setting == CruiseSettings.LKAS else CS.cruise_setting)
+        can_sends.append(hondacan.spam_buttons_command(self.camera_buttons_packer, self.CAN, CS.cruise_buttons, cruise_setting,
+                                                       CS.scm_ambient_light, self.CP, bus=self.CAN.camera,
+                                                       ones_boh=CS.scm_ones_boh))
+    elif self.CP.flags & HondaFlags.BOSCH_RADARLESS and takeover and self.frame % 4 == 0:
+      can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CS.cruise_buttons, self.camera_cruise_setting(CS),
                                                      CS.scm_ambient_light, self.CP, bus=self.CAN.camera))
 
     # Intelligent Cruise Button Management
