@@ -84,6 +84,38 @@ static int HONDA_GET_INTERCEPTOR(const CANPacket_t *msg) {
   return (int)avg;
 }
 
+// SCM_BUTTONS bytes 0-3, byte 0 in the highest bits
+static uint32_t honda_scm_buttons_bytes(const CANPacket_t *msg) {
+  return ((uint32_t)msg->data[0] << 24U) | ((uint32_t)msg->data[1] << 16U) | ((uint32_t)msg->data[2] << 8U) |
+         (uint32_t)msg->data[3];
+}
+
+// CAN FD SCM_BUTTONS, as bytes 0-3 packed: CRUISE_BUTTONS, AMBIENT_LIGHT_MAYBE and ONES_BOH (the signals a copy
+// must repeat), CRUISE_SETTING (repeated, except an LKAS press), and the bits no signal covers (a copy leaves them 0;
+// the car's are 0 too). COUNTER and CHECKSUM (byte 3 bits 5-0) are the copy's own.
+#define HONDA_BUTTONS_COPIED_BITS 0xE000FF80U
+#define HONDA_BUTTONS_SETTING_BITS 0x0C000000U
+#define HONDA_BUTTONS_UNNAMED_BITS 0x13FF0040U
+
+// LKAS filter: is this SCM_BUTTONS from OP an exact copy of the stock frame, with a driver's LKAS press
+// (CRUISE_SETTING 1) left out?
+static bool honda_is_buttons_copy_of(const CANPacket_t *msg, uint32_t stock) {
+  const uint32_t copy = honda_scm_buttons_bytes(msg);
+  const uint32_t stock_setting = (stock >> 26U) & 0x3U;
+  const uint32_t expected_setting = (stock_setting == 1U) ? 0U : stock_setting;
+  return (((copy ^ stock) & HONDA_BUTTONS_COPIED_BITS) == 0U) && (((copy >> 26U) & 0x3U) == expected_setting) &&
+         ((copy & HONDA_BUTTONS_UNNAMED_BITS) == 0U);
+}
+
+// a copy of one of the last two stock SCM_BUTTONS: OP's copy can trail the car's frames by one
+static bool honda_is_stock_buttons_copy(const CANPacket_t *msg) {
+  bool copy = safety.honda_stock_buttons_valid && honda_is_buttons_copy_of(msg, safety.honda_stock_buttons);
+  if (!copy && safety.honda_stock_buttons_prev_valid) {
+    copy = honda_is_buttons_copy_of(msg, safety.honda_stock_buttons_prev);
+  }
+  return copy;
+}
+
 static void honda_rx_hook(const CANPacket_t *msg) {
   const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) || ((safety_setup.honda_hw == HONDA_NIDEC) && !safety_setup.enable_gas_interceptor);
   unsigned int pt_bus = honda_get_pt_bus();
@@ -141,6 +173,15 @@ static void honda_rx_hook(const CANPacket_t *msg) {
     // stock buttons act as the clock for the OP button takeover freshness (see honda_bosch_fwd_hook)
     if (safety.honda_op_buttons_fresh > 0U) {
       safety.honda_op_buttons_fresh--;
+    }
+
+    // CAN FD: remember the last two stock frames for the LKAS filter's copy check (see honda_tx_hook).
+    // Only their signal bits: the safety may read nothing else of a received message
+    if (safety_setup.honda_bosch_canfd && (msg->addr == 0x296U)) {
+      safety.honda_stock_buttons_prev = safety.honda_stock_buttons;
+      safety.honda_stock_buttons_prev_valid = safety.honda_stock_buttons_valid;
+      safety.honda_stock_buttons = honda_scm_buttons_bytes(msg) & (HONDA_BUTTONS_COPIED_BITS | HONDA_BUTTONS_SETTING_BITS);
+      safety.honda_stock_buttons_valid = true;
     }
 
     uint8_t button = (msg->data[0] & 0xE0U) >> 5;
@@ -364,8 +405,17 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   // so the same check applies there. No bus check: this hook only sees whitelisted frames, and every
   // whitelisted SCM_BUTTONS frame (Nidec 0x1A6 bus 0, Bosch 0x296 on the buttons bus, radarless bus 2,
   // CAN FD bus 0 and 2) is a button frame this check must apply to.
+  // LKAS filter (CAN FD): OP sends the camera a copy of the driver's SCM_BUTTONS with any LKAS press left out,
+  // engaged or not, so the camera never sees the LKAS button and stock LKAS stays off. While not engaged, the
+  // only frames allowed besides cancel are exact copies of the car's last two frames: OP can't press anything
+  // the driver isn't pressing.
+  bool stock_buttons_copy = false;
+  if (safety_setup.honda_bosch_canfd && (msg->addr == 0x296U) && (msg->bus == 2U)) {
+    stock_buttons_copy = honda_is_stock_buttons_copy(msg);
+  }
+
   if (((msg->addr == 0x1A6U) || (msg->addr == 0x296U)) && !safety.controls_allowed) {
-    if (((msg->data[0] >> 5) & 0x7U) != 2U) {
+    if ((((msg->data[0] >> 5) & 0x7U) != 2U) && !stock_buttons_copy) {
       tx = false;
     }
   }
@@ -373,9 +423,12 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   // OP is streaming SCM_BUTTONS to the camera: block the stock buttons from forwarding while this
   // stream stays fresh (see honda_bosch_fwd_hook). Topped up here so the block fails safe: if OP
   // stops sending (e.g. it refuses to engage while the panda's button state machine allowed controls),
-  // the stock buttons resume forwarding within ~10 button frames (~0.4 s).
+  // the stock buttons resume forwarding within ~10 button frames (~0.4 s). On CAN FD, while not engaged,
+  // only an exact copy tops it up (a bare cancel doesn't), so a stale or wrong copy also ends the block.
   if (tx && (msg->addr == 0x296U) && (msg->bus == 2U)) {
-    safety.honda_op_buttons_fresh = 10U;
+    if (!safety_setup.honda_bosch_canfd || safety.controls_allowed || stock_buttons_copy) {
+      safety.honda_op_buttons_fresh = 10U;
+    }
   }
 
   // Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
@@ -721,13 +774,13 @@ static const safety_hooks honda_nidec_hooks = {
 static bool honda_bosch_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
 
-  // On radarless and CAN FD, OP takes over SCM_BUTTONS (0x296) towards the camera when engaged, to
-  // auto-disable stock LKAS and block the driver's LKAS button (the touch-steering-wheel timer would
-  // otherwise force a disengagement). Only block the stock buttons while OP's replacement stream is
+  // OP takes over SCM_BUTTONS (0x296) towards the camera: on radarless while engaged, to auto-disable stock
+  // LKAS and block the driver's LKAS button; on CAN FD at all times (the LKAS filter: the camera never sees the
+  // LKAS button, so stock LKAS stays off). Only block the stock buttons while OP's replacement stream is
   // actually flowing (honda_op_buttons_fresh): the camera needs SCM_BUTTONS content beyond the buttons
-  // (it raises an adaptive high beam error when the message goes missing), so a bare controls_allowed
-  // gate would starve it whenever the panda allows controls but OP refuses to engage.
-  if ((safety_setup.honda_bosch_radarless || safety_setup.honda_bosch_canfd) && safety.controls_allowed &&
+  // (it raises an adaptive high beam error when the message goes missing), so the block fails safe back to
+  // forwarding whenever OP stops sending.
+  if ((safety_setup.honda_bosch_canfd || (safety_setup.honda_bosch_radarless && safety.controls_allowed)) &&
       (safety.honda_op_buttons_fresh > 0U) && (bus_num == 0) && (addr == 0x296)) {
     block_msg = true;
   }
