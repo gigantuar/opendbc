@@ -1421,7 +1421,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if self.CP.flags & HondaFlags.BOSCH_CANFD:
       if not takeover:
         self.lkas_button_send_remaining = 0  # a recovery press cut short isn't finished later, unchecked
-      if self.frame % 4 == 0 and CS.scm_buttons_seen:
+      if self.frame % 4 == 0 and CS.scm_buttons_fresh:
         cruise_setting = self.camera_cruise_setting(CS) if takeover else \
                          (0 if CS.cruise_setting == CruiseSettings.LKAS else CS.cruise_setting)
         can_sends.append(hondacan.spam_buttons_command(self.camera_buttons_packer, self.CAN, CS.cruise_buttons, cruise_setting,

@@ -19,6 +19,9 @@ ButtonType = structs.CarState.ButtonEvent.Type
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
+# CAN FD LKAS filter: the car sends SCM_BUTTONS every 40 ms. After this long without one, there's nothing current to
+# copy, so the camera's copy stops rather than repeat a stale frame.
+SCM_BUTTONS_FRESH_FRAMES = round(0.2 / DT_CTRL)
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -89,9 +92,11 @@ class CarState(CarStateBase, CarStateExt):
 
     self.scm_ambient_light = 0
     # CAN FD LKAS filter (see carcontroller): SCM_BUTTONS' always-set bit, echoed on the camera's copy, and
-    # whether a valid SCM_BUTTONS has arrived yet (until then there's nothing to copy, and the panda allows no copy)
+    # whether a valid SCM_BUTTONS has arrived recently: the copy is sent only then (before the first one there's
+    # nothing to copy, and the panda allows no copy; if they stop, the copy stops too)
     self.scm_ones_boh = 0
-    self.scm_buttons_seen = False
+    self.scm_buttons_fresh = False
+    self.scm_buttons_age = SCM_BUTTONS_FRESH_FRAMES + 1  # control frames since the last valid SCM_BUTTONS
     # CAN FD deferred radar disable (see carcontroller): the stock radar is assumed alive until it has
     # been silent for a few frames, and the relay is detected open once the camera's STEERING_CONTROL
     # stops being physically visible on the PT bus.
@@ -136,7 +141,9 @@ class CarState(CarStateBase, CarStateExt):
       self.scm_ambient_light = cp.vl["SCM_BUTTONS"]["AMBIENT_LIGHT_MAYBE"]
     if self.CP.flags & HondaFlags.BOSCH_CANFD:
       self.scm_ones_boh = cp.vl["SCM_BUTTONS"]["ONES_BOH"]
-      self.scm_buttons_seen = self.scm_buttons_seen or len(cp.vl_all["SCM_BUTTONS"]["CRUISE_BUTTONS"]) > 0
+      arrived = len(cp.vl_all["SCM_BUTTONS"]["CRUISE_BUTTONS"]) > 0
+      self.scm_buttons_age = 0 if arrived else min(self.scm_buttons_age + 1, SCM_BUTTONS_FRESH_FRAMES + 1)
+      self.scm_buttons_fresh = self.scm_buttons_age <= SCM_BUTTONS_FRESH_FRAMES
 
     # used for car hud message
     # TODO: find CAR_SPEED for HONDA_ODYSSEY_TWN or use ACC_HUD w/ detection

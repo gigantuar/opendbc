@@ -3,6 +3,7 @@ import unittest
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, CanData, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.honda.carstate import SCM_BUTTONS_FRESH_FRAMES
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, CruiseButtons, CruiseSettings, HondaFlags
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -110,6 +111,34 @@ class TestHondaLkasFilter(unittest.TestCase):
         self._assert_copy(copies[0])
         self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
         self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_copy_stops_when_car_frames_stop(self):
+    # If the car's SCM_BUTTONS stop (a module dropping off the bus), the copy stops within 0.2 s instead of repeating
+    # the last frame, here one with a button held. It starts again with the car's next frame, and the panda takes it.
+    self.driver["CRUISE_BUTTONS"] = CruiseButtons.RES_ACCEL
+    self.assertGreater(len(self._run(80)), 0)
+    last_car_frame = 78  # the car sends at frame % 4 == 2
+    sent = []
+    for _ in range(100):
+      frame = self.frame
+      for copy in self._step(car_frames=False):
+        sent.append(frame)
+        self._assert_copy(copy)  # the last frame the car sent
+    self.assertTrue(sent)
+    self.assertLessEqual(max(sent) - last_car_frame, SCM_BUTTONS_FRESH_FRAMES)
+    self.assertEqual(sent, list(range(sent[0], sent[-1] + 1, 4)))  # at 25 Hz until then, and nothing after
+
+    self.driver["CRUISE_BUTTONS"] = 0  # released while the frames were missing
+    first_car_frame = next(f for f in range(self.frame, self.frame + 4) if f % 4 == 2)
+    resumed = []
+    for _ in range(16):
+      frame = self.frame
+      for copy in self._step():
+        resumed.append(frame)
+        self._assert_copy(copy)  # the current frame, not the held button
+    self.assertEqual(3, len(resumed))
+    self.assertLessEqual(resumed[0] - first_car_frame, 4)
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))  # the car's frames are blocked from the camera again
 
   def test_copy_counter_own(self):
     # openpilot's cancel and resume frames to the car don't pause the copy, and don't touch its counter
