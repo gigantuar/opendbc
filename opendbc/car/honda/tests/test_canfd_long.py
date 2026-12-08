@@ -11,6 +11,7 @@ from opendbc.car.honda import hondacan
 from opendbc.car.honda.canfd_long import ALL_MODULES_ADDR, CAMERA_GONE_FRAMES, CLEAR_FAULT_CODES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
                                          GAS_STEP_MAX, NO_LANE_POINTS, NO_POINT, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, \
                                          STOP_TRANSMITTING, WIND_FACTOR, GasBrake, RadarStandIn, Tick, clear_fault_codes
+from opendbc.car.honda.carstate import STARTUP_FAULT_FRAMES
 from opendbc.car.honda.tests.test_honda import HondaCarTest
 from opendbc.car.honda.values import CAR, DBC, HONDA_BOSCH_CANFD, CarControllerParams, HondaSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -752,12 +753,32 @@ class TestHondaCanfdLongCarState(CanfdLongCarTest):
 
   def test_cruise_fault(self):
     self._start()
-    self.assertFalse(self._state(100, None).accFaulted)
+    self.assertFalse(self._state(STARTUP_FAULT_FRAMES, None).accFaulted)
     self.assertTrue(self.CI.CS.out.cruiseState.available)
     self.cruise_fault = 1
     out = self._state(2, None)
     self.assertTrue(out.accFaulted)
     self.assertTrue(out.cruiseState.available)
+
+  def test_cruise_fault_left_over_at_start_up(self):
+    # the brake module can start a drive with a fault from the last one and drop it by itself: until then cruise
+    # shows as not available, and no fault is reported
+    self.cruise_fault = 1
+    out = self._state(300, None)
+    self.assertEqual((False, False), (out.accFaulted, out.cruiseState.available))
+    self.cruise_fault = 0
+    out = self._state(2, None)
+    self.assertEqual((False, True), (out.accFaulted, out.cruiseState.available))
+    # one that comes back during the start-up time is still taken as left over
+    self.cruise_fault = 1
+    out = self._state(100, None)
+    self.assertEqual((False, False), (out.accFaulted, out.cruiseState.available))
+    # after it, and after the first moment without one, a fault is a fault
+    self.cruise_fault = 0
+    self._state(STARTUP_FAULT_FRAMES, None)
+    self.cruise_fault = 1
+    out = self._state(2, None)
+    self.assertEqual((True, True), (out.accFaulted, out.cruiseState.available))
 
 
 if __name__ == "__main__":
