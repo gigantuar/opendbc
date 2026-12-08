@@ -150,7 +150,10 @@ class RadarStandIn:
   is built once and sent to both sides.
   """
 
-  SILENCE_RETRY_FRAMES = 50
+  # From one request to the next while the radar goes on transmitting. The panda starts to check for a radar that still
+  # transmits as early as a second after the relay opened, and takes one for a relay fault: with the first request
+  # 0.1 s after the relay opened, the third is still in time
+  SILENCE_RETRY_FRAMES = 40
   HUD_JUST_ENGAGED_MESSAGES = 30  # 3 s
 
   def __init__(self, packer, CAN, params):
@@ -169,7 +172,7 @@ class RadarStandIn:
       can_sends = []
       # a camera that was never seen on the car's side can't show the relay opening, as after a restart on the road
       if watch.relay_open or (not watch.camera_seen and frame >= RELAY_OPEN_CONTROL_FRAMES):
-        # the session the request is only accepted in, then the request, again every half second until it is quiet
+        # the session the request is only accepted in, then the request, again every 0.4 s until it is quiet
         if self.silence_frame % self.SILENCE_RETRY_FRAMES == 0:
           can_sends.append(CanData(RADAR_ADDR, EXTENDED_SESSION, self.CAN.pt))
         elif self.silence_frame % self.SILENCE_RETRY_FRAMES == 5:
