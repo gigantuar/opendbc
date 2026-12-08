@@ -4,6 +4,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.camera_buttons import CameraButtons
+from opendbc.car.honda.canfd_long import GAS_FACTOR, GAS_OFFSET, WIND_FACTOR, RadarStandIn
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 
@@ -109,6 +110,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
     self.camera_buttons = CameraButtons(dbc_names[Bus.pt], self.CAN) if CP.flags & HondaFlags.BOSCH_CANFD else None
+    # CAN FD with openpilot longitudinal: openpilot in the place of the radar, which is silenced
+    canfd_long = bool(CP.flags & HondaFlags.BOSCH_CANFD) and CP.openpilotLongitudinalControl
+    self.radar_stand_in = RadarStandIn(self.packer, self.CAN, self.params) if canfd_long else None
 
     self.braking = False
     self.brake_steady = 0.
@@ -133,6 +137,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     hud_control = CC.hudControl
     hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
     pcm_cancel_cmd = CC.cruiseControl.cancel
+
+    radar_stand_in = self.radar_stand_in
+    if radar_stand_in is not None:
+      # the set speed shows for as long as openpilot has one
+      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if 0 < CS.out.vCruise < 255 else 255
+      radar_stand_in.gas_brake.update(CC, CS, self.frame)
 
     if CC.longActive:
       accel = actuators.accel
@@ -167,8 +177,13 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # Send CAN commands
     can_sends = []
 
+    if radar_stand_in is not None:
+      # silences the radar, then keeps it silent and sends what the car misses without it
+      can_sends.extend(radar_stand_in.radar_requests(self.frame, CS.radar_watch))
+      if not CS.radar_watch.radar_transmitting:
+        can_sends.extend(radar_stand_in.messages(CC.enabled, CS.radar_watch))
     # tester present - w/ no response (keeps radar disabled)
-    if self.CP.flags & HondaFlags.BOSCH and not (self.CP.flags & HondaFlags.BOSCH_RADARLESS) and self.CP.openpilotLongitudinalControl:
+    elif self.CP.flags & HondaFlags.BOSCH and not (self.CP.flags & HondaFlags.BOSCH_RADARLESS) and self.CP.openpilotLongitudinalControl:
       if self.frame % 10 == 0:
         can_sends.append(make_tester_present_msg(0x18DAB0F1, 1, suppress_response=True))
 
@@ -218,7 +233,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       if self.frame % 2 == 0:
         ts = self.frame * DT_CTRL
 
-        if self.CP.flags & HondaFlags.BOSCH:
+        if radar_stand_in is not None:
+          gas_brake = radar_stand_in.gas_brake
+          self.accel = gas_brake.accel if CC.longActive else 0.0
+          # never while the radar sends its own
+          if not CS.radar_watch.radar_transmitting:
+            can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, gas_brake.gas,
+                                                          gas_brake.stopping_counter, self.CP, gas_brake.gas_force))
+        elif self.CP.flags & HondaFlags.BOSCH:
           self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           self.gas = float(np.interp(accel, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))
 
@@ -240,9 +262,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
           can_sends.extend(GasInterceptorCarController.update_gas_interceptor(self, CC, CS, gas, brake, wind_brake, self.packer, self.frame))
 
+    # CAN FD: the radar's ACC_HUD, at the radar's timing
+    if radar_stand_in is not None and CS.radar_watch.hud_tick and not CS.radar_watch.radar_transmitting:
+      can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_accel,
+                                               hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
+
     # Send dashboard UI commands.
     if self.frame % 10 == 0:
-      if self.CP.openpilotLongitudinalControl:
+      if self.CP.openpilotLongitudinalControl and radar_stand_in is None:
         # On Nidec, this also controls longitudinal positive acceleration
         can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_accel,
                                                  hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
@@ -265,7 +292,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
       if self.CP.openpilotLongitudinalControl:
         # TODO: combining with create_acc_hud block above will change message order and will need replay logs regenerated
-        if self.CP.flags & HondaFlags.BOSCH and not (self.CP.flags & HondaFlags.BOSCH_RADARLESS):
+        if self.CP.flags & HondaFlags.BOSCH and not (self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD)):
           can_sends.append(hondacan.create_radar_hud(self.packer, self.CAN.pt))
         if self.CP.carFingerprint == CAR.HONDA_CIVIC_BOSCH:
           can_sends.append(hondacan.create_legacy_brake_command(self.packer, self.CAN.pt))
@@ -273,6 +300,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.speed = pcm_speed
           if not self.CP_SP.enableGasInterceptor:
             self.gas = pcm_accel / self.params.NIDEC_GAS_MAX
+
+    # CAN FD: the radar's lane and cars for the dash, at the radar's timing
+    if radar_stand_in is not None and CS.radar_watch.path_tick and not CS.radar_watch.radar_transmitting:
+      can_sends.extend(radar_stand_in.dash_messages())
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, self.packer, self.frame,
@@ -290,6 +321,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     new_actuators.brake = self.brake
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
+    if radar_stand_in is not None:
+      # the learned values, for the log
+      learned = radar_stand_in.gas_brake.learned
+      new_actuators.speed = learned[GAS_OFFSET]
+      new_actuators.gas = learned[GAS_FACTOR]
+      new_actuators.brake = learned[WIND_FACTOR]
 
     self.frame += 1
     return new_actuators, can_sends
