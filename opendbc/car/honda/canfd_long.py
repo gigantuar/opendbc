@@ -283,7 +283,11 @@ class GasBrake:
     wind_brake = np.interp(v_ego, WIND_BRAKE_BP, WIND_BRAKE_V)
 
     # *** acceleration command ***
-    if accel < 1e-3 and v_ego < 3.0 and not (-1e-3 < v_ego < 1e-3):
+    if not CC.longActive:
+      # nothing is asked of the car, so nothing builds up for the next time
+      self.low_speed_brake.reset()
+      target_accel = accel
+    elif accel < 1e-3 and v_ego < 3.0 and not (-1e-3 < v_ego < 1e-3):
       target_accel = min(accel, accel + self.low_speed_brake.update(error=accel - a_ego, speed=v_ego))
     else:
       # let the extra braking go, 1 m/s^2 per second
