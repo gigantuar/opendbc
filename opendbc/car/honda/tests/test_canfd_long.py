@@ -664,8 +664,6 @@ class CanfdLongCarTest(HondaCarTest):
 
 
 class TestHondaCanfdLongStartUp(CanfdLongCarTest):
-  THIRD_REQUEST_IN_TIME = True
-
   def _radar_requests(self, sent):
     return [(frame, dat) for frame, addr, dat, bus in sent if addr == RADAR_ADDR]
 
@@ -734,25 +732,27 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
     self._open_relay()
     requests = self._radar_requests(self._run(140))
     first = requests[0][0]
-    expected = [(first + 50 * i + offset, dat) for i in range(ignored + 1) for offset, dat in ((0, EXTENDED_SESSION), (5, STOP_TRANSMITTING))]
+    expected = [(first + 40 * i + offset, dat) for i in range(ignored + 1) for offset, dat in ((0, EXTENDED_SESSION), (5, STOP_TRANSMITTING))]
     self.assertEqual(expected, requests[:len(expected)])
     return requests[len(expected):]
 
   def test_request_repeated_until_the_radar_is_silent(self):
-    # the second request goes out 0.6 s after the relay opened, before the panda's check can have started
+    # the second request goes out 0.5 s after the relay opened, before the panda's check can have started
     later = self._requests_to_a_radar_that_ignores(1)
     self.assertFalse(self.radar_transmitting)
     self.assertEqual({TESTER_PRESENT}, {dat for _, dat in later})
     self.assertEqual([], self.refused)
     self.assertFalse(self.safety.get_relay_malfunction())
 
-  def test_third_request_races_the_pandas_check(self):
-    # The third request goes out 1.1 s after the relay opened. The panda's check for a radar that still transmits
-    # starts with its second tick after the mode change, 1 to 2 s after it. Where the check comes first, the panda
-    # takes the radar's command for a relay fault and lets nothing more through, the third request included
-    self._requests_to_a_radar_that_ignores(2)
-    self.assertEqual(self.THIRD_REQUEST_IN_TIME, not self.radar_transmitting)
-    self.assertEqual(self.THIRD_REQUEST_IN_TIME, not self.safety.get_relay_malfunction())
+  def test_third_request_is_before_the_pandas_check(self):
+    # The panda's check for a radar that still transmits starts with its second tick after the mode change, 1 to 2 s
+    # after it, and a radar heard then is taken for a relay fault. The third request goes out 0.9 s after the relay
+    # opened: a radar that ignores two is silenced before the check, wherever the tick falls
+    later = self._requests_to_a_radar_that_ignores(2)
+    self.assertFalse(self.radar_transmitting)
+    self.assertEqual({TESTER_PRESENT}, {dat for _, dat in later})
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
 
   def test_radar_left_alone_if_the_panda_refuses(self):
     # a panda that doesn't allow openpilot longitudinal stays in the stock mode: the requests are refused, the radar
@@ -813,7 +813,6 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
 class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):
   """The same start-ups with the panda's first tick right at the mode change: its check starts as early as it can"""
   PANDA_TICK_FRAME = 0
-  THIRD_REQUEST_IN_TIME = False
 
 
 class TestHondaCanfdLongStockCruise(HondaCarTest):
