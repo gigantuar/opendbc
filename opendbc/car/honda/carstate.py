@@ -42,6 +42,7 @@ class CarState(CarStateBase, CarStateExt):
     self.brake_switch_prev = False
     self.brake_switch_active = False
     self.low_speed_alert = False
+    self.steer_control_active = True
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -111,6 +112,10 @@ class CarState(CarStateBase, CarStateExt):
       # NO_TORQUE_ALERT_2 can be caused by bump or steering nudge from driver
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
+
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      # whether the power steering is acting on the steering commands it receives
+      self.steer_control_active = bool(cp.vl["STEER_STATUS"]["STEER_CONTROL_ACTIVE"])
 
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
