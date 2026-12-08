@@ -276,6 +276,16 @@ class TestGasBrake(unittest.TestCase):
     self._update(-0.45, v_ego=5.0, a_ego=3.0, state=LongCtrlState.pid, n=1000)
     self.assertEqual(0.0, learned[GAS_OFFSET])
 
+  def test_values_handed_in_are_held_to_the_same_bounds(self):
+    learned = self.gas_brake.learned
+    self.gas_brake.set_learned({GAS_OFFSET: 5.0, GAS_FACTOR: 50.0, WIND_FACTOR: -1.0})
+    self.assertEqual({GAS_OFFSET: 0.4, GAS_FACTOR: 3.0, WIND_FACTOR: 0.1}, learned)
+    self.gas_brake.set_learned({GAS_OFFSET: -0.2, GAS_FACTOR: 0.0, WIND_FACTOR: 7.0})
+    self.assertEqual({GAS_OFFSET: 0.0, GAS_FACTOR: 0.01, WIND_FACTOR: 3.0}, learned)
+    # one that is no number is not taken over
+    self.gas_brake.set_learned({GAS_OFFSET: math.nan, GAS_FACTOR: math.inf, WIND_FACTOR: 1.2})
+    self.assertEqual({GAS_OFFSET: 0.0, GAS_FACTOR: 0.01, WIND_FACTOR: 1.2}, learned)
+
   def test_wind_factor_not_lowered_while_braking(self):
     learned = self.gas_brake.learned
     self._update(1.0, v_ego=30.0, a_ego=0.5, state=LongCtrlState.pid, n=10)
