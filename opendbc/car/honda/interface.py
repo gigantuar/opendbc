@@ -234,6 +234,10 @@ class CarInterface(CarInterfaceBase):
       if 0x223 in fingerprint[CAN.pt]:
         ret.flags |= HondaFlagsSP.HYBRID_ALT_BRAKEHOLD.value
 
+    # the camera's CAMERA_MESSAGES carries the speed limit signs it reads
+    if candidate in HONDA_BOSCH_CANFD and 0x35E in fingerprint[CAN.camera]:
+      ret.flags |= HondaFlagsSP.HAS_CAMERA_MESSAGES.value
+
     if candidate == CAR.HONDA_CIVIC:
       if ret.flags & HondaFlagsSP.EPS_MODIFIED:
         stock_cp.lateralTuning.pid.kpV, stock_cp.lateralTuning.pid.kiV = [[0.3], [0.1]]
