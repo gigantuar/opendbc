@@ -334,9 +334,10 @@ class TestDashLane(unittest.TestCase):
       self.lane.update(model, 20.0)
       self._assert_idle()
       self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
-    # lines that end before the last point's distance: nothing to draw either
+    # lines that end before the last point's distance: nothing to draw either, and no line is reported
     self.lane.update(model_msg(reach=90.0), 20.0)
     self._assert_idle()
+    self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
 
   def test_centered_lane(self):
     self.lane.update(model_msg(), 10.0)
@@ -378,6 +379,18 @@ class TestDashLane(unittest.TestCase):
     for prob, trusted in [(0.2, False), (0.25, True), (0.15, True), (0.1, True), (0.09, False), (0.2, False)]:
       self.lane.update(model_msg(left_prob=prob), 10.0)
       self.assertEqual((trusted, True), (self.lane.left_line, self.lane.right_line), prob)
+
+  def test_lines_lost_together_have_to_be_seen_well_again(self):
+    self.lane.update(model_msg(), 10.0)
+    for model in (model_msg(left_prob=0.05, right_prob=0.05), None):
+      self.lane.update(model, 10.0)
+      self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
+      # the lower probability keeps a line, it doesn't bring one back
+      self.lane.update(model_msg(left_prob=0.15, right_prob=0.15), 10.0)
+      self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
+      self._assert_idle()
+      self.lane.update(model_msg(left_prob=0.3, right_prob=0.3), 10.0)
+      self.assertEqual((True, True), (self.lane.left_line, self.lane.right_line))
 
   def test_moves_gradually(self):
     self.lane.update(model_msg(), 40.0)
