@@ -3,6 +3,7 @@ import unittest
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, CanData, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.honda.carcontroller import HUD_STATE_CHANGE_FRAMES
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, HondaFlags
 
@@ -57,6 +58,73 @@ class HondaCarTest(unittest.TestCase):
       addr = self.car_packer.dbc.name_to_msg[name].address
       out += [self._decode(name, bus, addr, dat, nanos) for a, dat, b in sendcan if a == addr and b == bus]
     return out
+
+
+class TestHondaCanfdDash(HondaCarTest):
+  """The lane-keeping status openpilot shows on a CAN FD Honda's dash (LKAS_HUD)"""
+
+  @staticmethod
+  def _mads(enabled):
+    return structs.CarControlSP(mads=structs.ModularAssistiveDrivingSystem(available=True, enabled=enabled))
+
+  def _hud(self, frames, CC=None, CC_SP=None):
+    return self._sent("LKAS_HUD", self.CAN.lkas, frames, CC, CC_SP)
+
+  def test_dashed_while_on_solid_while_steering(self):
+    steering = structs.CarControl(latActive=True, actuators=structs.CarControl.Actuators(torque=0.3))
+    for CC, CC_SP, dashed, solid in [
+      (None, self._mads(False), 0, 0),      # lane keeping off
+      (None, self._mads(True), 1, 0),       # on, not steering
+      (steering, self._mads(True), 1, 1),   # steering
+      (None, self._mads(True), 1, 0),
+      (None, self._mads(False), 0, 0),
+    ]:
+      hud = self._hud(50, CC, CC_SP)
+      self.assertEqual(5, len(hud))
+      for msg in hud:
+        self.assertEqual((dashed, solid), (msg["DASHED_LANES"], msg["SOLID_LANES"]))
+        self.assertEqual((1, 3, 0), (msg["LKAS_READY"], msg["LANE_LINES"], msg["LKAS_PROBLEM"]))
+
+  def test_dashed_without_mads(self):
+    # without MADS, lane keeping is on whenever openpilot shows its lanes
+    for visible in (False, True, False):
+      CC = structs.CarControl(hudControl=structs.CarControl.HUDControl(lanesVisible=visible))
+      self.assertEqual([int(visible)] * 3, [msg["DASHED_LANES"] for msg in self._hud(30, CC)])
+
+  def test_not_solid_at_the_steering_limit(self):
+    steering = structs.CarControl(latActive=True, actuators=structs.CarControl.Actuators(torque=1.0))
+    solid = [msg["SOLID_LANES"] for msg in self._hud(600, steering, self._mads(True))]
+    self.assertEqual(1, solid[0])   # the command ramps up to the limit
+    self.assertEqual(0, solid[-1])  # at the limit
+    self.assertEqual(sorted(solid, reverse=True), solid)
+    easing = structs.CarControl(latActive=True, actuators=structs.CarControl.Actuators(torque=0.9))
+    self.assertEqual(1, self._hud(50, easing, self._mads(True))[-1]["SOLID_LANES"])
+
+  def test_state_change_pulse(self):
+    # 3 s at the start and after each change of whether the dash shows steering, and not in between
+    pulse = [1] * HUD_STATE_CHANGE_FRAMES
+    steering = structs.CarControl(latActive=True, actuators=structs.CarControl.Actuators(torque=0.3))
+    for CC in (None, steering, None):
+      changes = [msg["LKAS_STATE_CHANGE"] for msg in self._hud(1000, CC, self._mads(True))]
+      self.assertEqual(pulse + [0] * (100 - HUD_STATE_CHANGE_FRAMES), changes)
+    # a second change during a pulse starts the 3 s again
+    changes = [msg["LKAS_STATE_CHANGE"] for msg in self._hud(100, steering, self._mads(True)) + self._hud(1000, None, self._mads(True))]
+    self.assertEqual([1] * 10 + pulse + [0] * (100 - HUD_STATE_CHANGE_FRAMES), changes)
+
+  def test_problem_on_permanent_steering_fault(self):
+    self.assertEqual(0, self._hud(20)[-1]["LKAS_PROBLEM"])
+    self.steer_status["STEER_STATUS"] = 5  # fault_1
+    self.assertEqual(1, self._hud(20)[-1]["LKAS_PROBLEM"])
+    self.steer_status["STEER_STATUS"] = 6  # tmp_fault: not permanent
+    self.assertEqual(0, self._hud(20)[-1]["LKAS_PROBLEM"])
+
+  def test_other_hondas_unchanged(self):
+    # a radarless Honda: the state-change flag held, dashed and solid both follow active steering
+    self._setup(CAR.HONDA_CIVIC_2022)
+    steering = structs.CarControl(latActive=True, actuators=structs.CarControl.Actuators(torque=1.0))
+    for CC, active in ((None, 0), (steering, 1)):
+      for msg in self._sent("LKAS_HUD", self.CAN.lkas, 600, CC, self._mads(True)):
+        self.assertEqual((1, active, active), (msg["LKAS_STATE_CHANGE"], msg["DASHED_LANES"], msg["SOLID_LANES"]))
 
 
 class TestHondaCanfdSteering(HondaCarTest):
