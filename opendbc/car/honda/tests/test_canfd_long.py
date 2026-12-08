@@ -213,6 +213,18 @@ class TestGasBrake(unittest.TestCase):
       self.assertAlmostEqual(wanted, self._update(**kwargs, n=25).accel)
       self.assertAlmostEqual(wanted, self._update(**kwargs, n=25).accel)
 
+  def test_no_braking_builds_up_while_not_active(self):
+    # driven by hand at low speed, the car does anything but what a request of zero would ask for. None of it is
+    # held against the next engagement
+    self._update(0.0, v_ego=2.0, a_ego=1.0, active=False, n=500)
+    self.assertEqual(0.0, self.gas_brake.accel)
+    self.assertAlmostEqual(-0.5, self._update(-0.5, v_ego=2.0, a_ego=-0.5).accel)
+
+    # and what had built up is dropped when openpilot stops controlling the speed
+    self.assertAlmostEqual(-1.5, self._update(-0.5, v_ego=2.0, a_ego=0.0, n=100).accel)
+    self._update(0.0, v_ego=2.0, a_ego=0.0, active=False)
+    self.assertAlmostEqual(-0.5, self._update(-0.5, v_ego=2.0, a_ego=-0.5).accel)
+
   def test_braking_builds_slowly_while_stopping(self):
     accels = [self._update(-2.0, state=LongCtrlState.stopping).accel for _ in range(50)]
     self.assertTrue(np.allclose([-0.002 * (i + 1) for i in range(50)], accels))
