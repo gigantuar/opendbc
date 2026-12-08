@@ -3,6 +3,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.camera_buttons import CameraButtons
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 
@@ -107,6 +108,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
+    self.camera_buttons = CameraButtons(dbc_names[Bus.pt], self.CAN) if CP.flags & HondaFlags.BOSCH_CANFD else None
 
     self.braking = False
     self.brake_steady = 0.
@@ -207,9 +209,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append(hondacan.create_bosch_supplemental_1(self.packer, self.CAN))
       # If using stock ACC, spam cancel command to kill gas when OP disengages.
       if pcm_cancel_cmd:
-        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, self.CP))
+        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, self.CP, CS.scm_ambient_light))
       elif CC.cruiseControl.resume:
-        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.RES_ACCEL, self.CP))
+        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.RES_ACCEL, self.CP, CS.scm_ambient_light))
 
     else:
       # Send gas and brake commands.
@@ -274,7 +276,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, self.packer, self.frame,
-                                                                       self.last_button_frame, self.CAN))
+                                                                       self.last_button_frame, self.CAN, CS.scm_ambient_light))
+
+    # CAN FD: the camera's copy of the steering wheel buttons, with openpilot's own LKAS press only while engaged
+    if self.camera_buttons is not None:
+      engaged = CC.enabled and not pcm_cancel_cmd and not CC.cruiseControl.resume
+      can_sends.extend(self.camera_buttons.update(self.frame, CS, engaged))
 
     new_actuators = actuators.as_builder()
     new_actuators.speed = self.speed
