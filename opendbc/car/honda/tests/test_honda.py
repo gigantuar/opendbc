@@ -21,6 +21,8 @@ class TestHondaFingerprint(unittest.TestCase):
 class HondaCarTest(unittest.TestCase):
   """The car's frames go into the car code, one 100 Hz step at a time, and the frames it sends come back decoded"""
   CAR = CAR.HONDA_PILOT_4G_MMR
+  ALPHA_LONG = False
+  PT_ADDRS: tuple[int, ...] = ()  # of the car's messages that decide how it is set up
 
   def setUp(self):
     self._setup(self.CAR)
@@ -28,8 +30,9 @@ class HondaCarTest(unittest.TestCase):
   def _setup(self, car):
     CarInterface = interfaces[car]
     fingerprint = gen_empty_fingerprint()
-    self.CP = CarInterface.get_params(car, fingerprint, [], alpha_long=False, is_release=False, docs=False)
-    self.CP_SP = CarInterface.get_params_sp(self.CP, car, fingerprint, [], alpha_long=False, is_release_sp=False, docs=False)
+    fingerprint[0].update(dict.fromkeys(self.PT_ADDRS, 8))
+    self.CP = CarInterface.get_params(car, fingerprint, [], alpha_long=self.ALPHA_LONG, is_release=False, docs=False)
+    self.CP_SP = CarInterface.get_params_sp(self.CP, car, fingerprint, [], alpha_long=self.ALPHA_LONG, is_release_sp=False, docs=False)
     self.CI = CarInterface(self.CP, self.CP_SP)
     self.CAN = CanBus(self.CP)
     self.car_packer = CANPacker(DBC[car][Bus.pt])  # the car's own frames, with their own counters
@@ -39,6 +42,9 @@ class HondaCarTest(unittest.TestCase):
 
   def _car_frames(self):
     return [self.car_packer.make_can_msg("STEER_STATUS", self.CAN.pt, self.steer_status)]
+
+  def _car_frames_read(self):
+    """What openpilot does between reading the car's frames and the controls step"""
 
   def _decode(self, name, bus, addr, dat, nanos):
     parser = self.sent_parsers.setdefault((name, bus), CANParser(DBC[self.CAR][Bus.pt], [(name, 0)], bus))
@@ -50,6 +56,7 @@ class HondaCarTest(unittest.TestCase):
     CC_SP = structs.CarControlSP() if CC_SP is None else CC_SP
     nanos = int((self.frame + 1) * DT_CTRL * 1e9)
     self.CI.update([(nanos, [CanData(addr, dat, bus) for addr, dat, bus in self._car_frames()])])
+    self._car_frames_read()
     _, sendcan = self.CI.apply(CC.as_reader(), CC_SP, nanos)
     self.frame += 1
     return nanos, sendcan

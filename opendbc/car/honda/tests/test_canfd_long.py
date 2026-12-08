@@ -1,6 +1,30 @@
+import math
 import unittest
+from types import SimpleNamespace
 
+import numpy as np
+
+from opendbc.can import CANPacker
+from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
+from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.canfd_long import CAMERA_GONE_FRAMES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, GAS_STEP_MAX, NO_LANE_POINTS, NO_POINT, \
+                                         RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, GasBrake, RadarStandIn, \
+                                         Tick
+from opendbc.car.honda.tests.test_honda import HondaCarTest
+from opendbc.car.honda.values import CAR, DBC, HONDA_BOSCH_CANFD, CarControllerParams, HondaSafetyFlags
+from opendbc.safety.tests.libsafety import libsafety_py
+
+LongCtrlState = structs.CarControl.Actuators.LongControlState
+SafetyModel = structs.CarParams.SafetyModel
+
+TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
+MUX_SEQUENCE = [*range(1, 11), *range(17, 27), *range(33, 43), *range(49, 59)]
+
+# the messages openpilot sends in the radar's place, with the buses each goes to and how often
+ACC_MSGS = {"ACC_CONTROL": 50, "ACC_CONTROL_ON": 50, "ACC_HUD": 10}                                   # to the car
+DISPLAY_MSGS = {"RADAR_HUD_CANFD": 10, "BOSCH_SUPPLEMENTAL_CANFD": 1, "RADAR_LEAD": 5, "RADAR_LEAD2": 5,
+                "LANE_PATH": 50, "HUD_OBJECTS": 50}                                                   # to the car and the camera
 
 
 class TestHondaChecksum(unittest.TestCase):
@@ -13,6 +37,667 @@ class TestHondaChecksum(unittest.TestCase):
       self.assertEqual(checksum, hondacan.honda_checksum(address, None, zeros), hex(address))
     self.assertEqual(4, hondacan.honda_checksum(0x6CD5558, None, bytearray.fromhex("123456789ABCDEF0")))
     self.assertEqual(4, hondacan.honda_checksum(0x6CD5558, None, bytearray.fromhex("123456789ABCDEFF")))  # its own nibble doesn't count
+
+
+class TestHondaCanfdLongParams(unittest.TestCase):
+  @staticmethod
+  def _params(car, alpha_long, pt_addrs=()):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0].update(dict.fromkeys(pt_addrs, 8))
+    return interfaces[car].get_params(car, fingerprint, [], alpha_long=alpha_long, is_release=False, docs=False)
+
+  def test_offered_on_every_canfd_honda(self):
+    for car in HONDA_BOSCH_CANFD:
+      CP = self._params(car, True, (0x1BE,))
+      self.assertTrue(CP.alphaLongitudinalAvailable, car)
+      self.assertTrue(CP.openpilotLongitudinalControl, car)
+      self.assertFalse(CP.pcmCruise, car)
+      self.assertEqual(SafetyModel.hondaBosch, CP.safetyConfigs[-1].safetyModel, car)
+      self.assertEqual(HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.ALT_BRAKE, CP.safetyConfigs[-1].safetyParam, car)
+      self.assertAlmostEqual(0.05, CP.longitudinalActuatorDelay, msg=car)
+
+  def test_off_unless_switched_on(self):
+    for car in HONDA_BOSCH_CANFD:
+      CP = self._params(car, False, (0x1BE,))
+      self.assertTrue(CP.alphaLongitudinalAvailable, car)
+      self.assertFalse(CP.openpilotLongitudinalControl, car)
+      self.assertTrue(CP.pcmCruise, car)
+      self.assertEqual(HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE, CP.safetyConfigs[-1].safetyParam, car)
+
+  def test_gas_command_range(self):
+    # one car's is wider, and it is set for that car alone
+    for car in HONDA_BOSCH_CANFD:
+      params = CarControllerParams(self._params(car, True))
+      if car == CAR.HONDA_PILOT_4G:
+        self.assertEqual([0, 2000], params.BOSCH_GAS_LOOKUP_V)
+      else:
+        self.assertIs(CarControllerParams.BOSCH_GAS_LOOKUP_V, params.BOSCH_GAS_LOOKUP_V, car)
+
+  def test_learned_values(self):
+    car = CAR.HONDA_PILOT_4G_MMR
+    for alpha_long in (False, True):
+      CP = self._params(car, alpha_long)
+      CP_SP = interfaces[car].get_params_sp(CP, car, gen_empty_fingerprint(), [], alpha_long=alpha_long, is_release_sp=False, docs=False)
+      CI = interfaces[car](CP, CP_SP)
+      if not alpha_long:
+        # nothing is learned with the car's own cruise, and handing values in changes nothing
+        CI.set_learned_values({GAS_FACTOR: 2.0})
+        self.assertEqual({}, CI.get_learned_values())
+        continue
+      self.assertEqual({GAS_OFFSET: 0.0, GAS_FACTOR: 1.0, WIND_FACTOR: 1.0}, CI.get_learned_values())
+      # what was saved is taken over; a value that was never saved keeps its start value, other names are ignored
+      CI.set_learned_values({GAS_OFFSET: 0.1, GAS_FACTOR: 1.5, WIND_FACTOR: None, "SomethingElse": 3.0})
+      self.assertEqual({GAS_OFFSET: 0.1, GAS_FACTOR: 1.5, WIND_FACTOR: 1.0}, CI.get_learned_values())
+      # what is handed out is a copy
+      CI.get_learned_values()[GAS_FACTOR] = 9.0
+      self.assertEqual(1.5, CI.get_learned_values()[GAS_FACTOR])
+
+
+class TestTick(unittest.TestCase):
+  def test_once_per_reference(self):
+    tick = Tick(3)
+    arrived = [True, False, False, False, False, False, True, False, True, False, False, False, False]
+    self.assertEqual([0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0], [int(tick.update(a)) for a in arrived])
+
+
+class TestRadarStandIn(unittest.TestCase):
+  def test_mux_sequence(self):
+    stand_in = RadarStandIn(CANPacker(DBC[CAR.HONDA_PILOT_4G_MMR][Bus.pt]), SimpleNamespace(pt=0, camera=2), CarControllerParams)
+    self.assertEqual(MUX_SEQUENCE * 2, [stand_in.next_mux() for _ in range(80)])
+
+
+class TestGasBrake(unittest.TestCase):
+  def setUp(self):
+    self.gas_brake = GasBrake(CarControllerParams)
+    self.frame = 0
+
+  def _update(self, accel, v_ego=0.0, a_ego=0.0, state=LongCtrlState.off, active=True, pitch=0.0, gas_pressed=False, brake_pressed=False, n=1):
+    CC = SimpleNamespace(orientationNED=[0.0, pitch, 0.0], longActive=active, actuators=SimpleNamespace(accel=accel, longControlState=state))
+    CS = SimpleNamespace(out=SimpleNamespace(vEgo=v_ego, aEgo=a_ego, gasPressed=gas_pressed, brakePressed=brake_pressed))
+    for _ in range(n):
+      self.gas_brake.update(CC, CS, self.frame)
+      self.gas_brake.update(CC, CS, self.frame + 1)  # the frame in between changes nothing
+      self.frame += 2
+    return self.gas_brake
+
+  def test_acceleration_within_the_limits(self):
+    for accel, expected in [(-5.0, -3.5), (-3.5, -3.5), (-1.0, -1.0), (0.0, 0.0), (1.5, 1.5), (2.0, 2.0), (3.0, 2.0)]:
+      self.assertEqual(expected, self._update(accel).accel)
+    self.assertEqual(0.0, self._update(1.5, active=False).accel)
+
+  def test_gas_from_the_pedal_force(self):
+    # half the largest pedal force is half the largest gas command, reached in steps
+    gas = [self._update(1.0).gas for _ in range(20)]
+    self.assertEqual([float(min(GAS_STEP_MAX * (i + 1), 800)) for i in range(20)], gas)
+    self.assertEqual(1.0, self.gas_brake.gas_force)
+    # it falls at once
+    self.assertEqual(400.0, self._update(0.5).gas)
+    self.assertEqual(0.0, self._update(-1.0).gas)
+    self.assertEqual(-1.0, self.gas_brake.gas_force)
+    self.assertEqual(float(CarControllerParams.BOSCH_GAS_LOOKUP_V[-1]), self._update(5.0, n=100).gas)
+
+  def test_gas_holds_speed_against_wind_and_slope(self):
+    level = self._update(0.0, v_ego=30.0, n=100).gas_force
+    self.assertAlmostEqual(float(np.interp(30.0, [22.4, 31.3], [0.136, 0.267])), level)
+    self.assertLess(self._update(0.0, v_ego=15.0).gas_force, level)
+    uphill = self._update(0.0, v_ego=30.0, pitch=0.05).gas_force
+    self.assertAlmostEqual(level + math.sin(0.05) * 9.81, uphill, places=3)
+    self.assertLess(self._update(0.0, v_ego=30.0, pitch=-0.05).gas_force, 0.0)  # downhill: braking
+
+    # the learned values: more wind, an offset, and a factor on the whole
+    self.gas_brake.set_learned({WIND_FACTOR: 2.0, GAS_OFFSET: 0.25, GAS_FACTOR: 1.5})
+    force = self._update(0.0, v_ego=30.0, n=100).gas_force
+    self.assertAlmostEqual(2.0 * level + 0.25, force)
+    self.assertAlmostEqual(force * 1.5 / 2.0 * 1600, self.gas_brake.gas)
+
+  def test_more_braking_at_low_speed_when_the_car_slows_too_little(self):
+    # below 3 m/s, braking is added for as long as the car slows less than asked, up to 2 m/s^2
+    self.assertAlmostEqual(-0.5 - 0.5 / 50, self._update(-0.5, v_ego=2.0, a_ego=0.0).accel)
+    self.assertAlmostEqual(-1.0, self._update(-0.5, v_ego=2.0, a_ego=0.0, n=49).accel)
+    self.assertAlmostEqual(-2.5, self._update(-0.5, v_ego=2.0, a_ego=0.0, n=500).accel)
+    # taken back when the car slows more than asked, and never turned into less braking than asked
+    self.assertAlmostEqual(-2.0, self._update(-0.5, v_ego=2.0, a_ego=-1.0, n=50).accel)
+    self.assertAlmostEqual(-0.5, self._update(-0.5, v_ego=2.0, a_ego=-1.0, n=500).accel)
+
+    # let go at 1 m/s^2 per second once it no longer applies: faster, stopped, or accelerating
+    for kwargs in ({"accel": -0.5, "v_ego": 3.0}, {"accel": -0.5, "v_ego": 0.0}, {"accel": 0.5, "v_ego": 2.0}):
+      self.assertAlmostEqual(-1.5, self._update(-0.5, v_ego=2.0, a_ego=0.0, n=100).accel)
+      wanted = kwargs["accel"]
+      self.assertAlmostEqual(wanted - 1.0 + 0.02, self._update(**kwargs).accel)
+      self.assertAlmostEqual(wanted - 0.5, self._update(**kwargs, n=24).accel)
+      self.assertAlmostEqual(wanted, self._update(**kwargs, n=25).accel)
+      self.assertAlmostEqual(wanted, self._update(**kwargs, n=25).accel)
+
+  def test_braking_builds_slowly_while_stopping(self):
+    accels = [self._update(-2.0, state=LongCtrlState.stopping).accel for _ in range(50)]
+    self.assertTrue(np.allclose([-0.002 * (i + 1) for i in range(50)], accels))
+    self.assertEqual(50, self.gas_brake.stopping_counter)
+    # not limited in any other state, and the count of stopping frames starts again
+    self.assertEqual(-2.0, self._update(-2.0, state=LongCtrlState.pid).accel)
+    self.assertEqual(0, self.gas_brake.stopping_counter)
+    # nor when less braking is asked for
+    self.assertEqual(-1.0, self._update(-1.0, state=LongCtrlState.stopping).accel)
+    self.assertEqual(1, self.gas_brake.stopping_counter)
+    self.assertEqual(0, self._update(0.5, state=LongCtrlState.stopping).stopping_counter)
+
+  def test_learns_only_under_speed_control(self):
+    start = dict(self.gas_brake.learned)
+    for kwargs in ({"state": LongCtrlState.off}, {"state": LongCtrlState.stopping}, {"state": LongCtrlState.starting},
+                   {"state": LongCtrlState.pid, "gas_pressed": True}):
+      self._update(1.0, v_ego=20.0, a_ego=0.0, n=100, **kwargs)
+      self.assertEqual(start, self.gas_brake.learned)
+    self._update(1.0, v_ego=20.0, a_ego=0.0, state=LongCtrlState.pid)
+    self.assertNotEqual(start, self.gas_brake.learned)
+
+  def test_learns_from_the_car_falling_short_or_overshooting(self):
+    learned = self.gas_brake.learned
+    # the car accelerates less than asked: more gas and more wind next time
+    self._update(1.0, v_ego=20.0, a_ego=0.5, state=LongCtrlState.pid, n=10)
+    self.assertGreater(learned[GAS_FACTOR], 1.0)
+    self.assertGreater(learned[WIND_FACTOR], 1.0)
+    self.assertEqual(0.0, learned[GAS_OFFSET])  # only near zero pedal force
+    # more than asked: less
+    factor, wind = learned[GAS_FACTOR], learned[WIND_FACTOR]
+    self._update(1.0, v_ego=20.0, a_ego=1.5, state=LongCtrlState.pid, n=10)
+    self.assertLess(learned[GAS_FACTOR], factor)
+    self.assertLess(learned[WIND_FACTOR], wind)
+
+    # the offset is learned where the pedal force is about zero, and only while moving
+    self._update(-0.1, v_ego=0.5, a_ego=-0.5, state=LongCtrlState.pid, n=10)
+    self.assertEqual(0.0, learned[GAS_OFFSET])
+    self._update(-0.1, v_ego=5.0, a_ego=-0.5, state=LongCtrlState.pid, n=10)
+    self.assertGreater(learned[GAS_OFFSET], 0.0)
+
+  def test_learned_values_stay_within_bounds(self):
+    learned = self.gas_brake.learned
+    self._update(0.3, v_ego=40.0, a_ego=-3.0, state=LongCtrlState.pid, n=100000)
+    self.assertEqual((3.0, 3.0), (learned[GAS_FACTOR], learned[WIND_FACTOR]))
+    self._update(-0.05, v_ego=5.0, a_ego=-3.0, state=LongCtrlState.pid, n=1000)
+    self.assertEqual(0.4, learned[GAS_OFFSET])
+    self._update(0.3, v_ego=40.0, a_ego=3.0, state=LongCtrlState.pid, n=100000)
+    self.assertEqual((0.01, 0.1), (learned[GAS_FACTOR], learned[WIND_FACTOR]))
+    self._update(-0.45, v_ego=5.0, a_ego=3.0, state=LongCtrlState.pid, n=1000)
+    self.assertEqual(0.0, learned[GAS_OFFSET])
+
+  def test_wind_factor_not_lowered_while_braking(self):
+    learned = self.gas_brake.learned
+    self._update(1.0, v_ego=30.0, a_ego=0.5, state=LongCtrlState.pid, n=10)
+    wind = learned[WIND_FACTOR]
+    # braking, and the car slows less than asked: that says nothing about the wind
+    self._update(-1.0, v_ego=30.0, a_ego=-0.5, state=LongCtrlState.pid, n=50)
+    self.assertEqual(wind, learned[WIND_FACTOR])
+    # braking, and it slows more than asked: it may still rise
+    self._update(-1.0, v_ego=30.0, a_ego=-1.5, state=LongCtrlState.pid, n=50)
+    self.assertGreater(learned[WIND_FACTOR], wind)
+
+  def test_nothing_rises_at_full_pedal_force(self):
+    learned = self.gas_brake.learned
+    self._update(1.0, v_ego=30.0, a_ego=0.5, state=LongCtrlState.pid, n=10)
+    factor, wind = learned[GAS_FACTOR], learned[WIND_FACTOR]
+    # more can't be asked of the engine, so falling short there teaches nothing
+    self._update(2.0, v_ego=30.0, a_ego=0.5, state=LongCtrlState.pid, n=50)
+    self.assertEqual((factor, wind), (learned[GAS_FACTOR], learned[WIND_FACTOR]))
+    # but they may fall
+    self._update(2.0, v_ego=30.0, a_ego=2.5, state=LongCtrlState.pid, n=50)
+    self.assertLess(learned[GAS_FACTOR], factor)
+    self.assertLess(learned[WIND_FACTOR], wind)
+
+  def test_pitch_followed_on_every_frame(self):
+    CC = SimpleNamespace(orientationNED=[0.0, 0.05, 0.0], longActive=True, actuators=SimpleNamespace(accel=0.0, longControlState=LongCtrlState.off))
+    CS = SimpleNamespace(out=SimpleNamespace(vEgo=0.0, aEgo=0.0, gasPressed=False, brakePressed=False))
+    self.gas_brake.update(CC, CS, 1)  # a frame without a gas and brake step
+    self.assertEqual(0.0, self.gas_brake.gas_force)
+    CC.orientationNED = []            # not known any more: the last one stays
+    self.gas_brake.update(CC, CS, 2)
+    self.assertAlmostEqual(math.sin(0.05) * 9.81, self.gas_brake.gas_force, places=3)
+
+
+class CanfdLongCarTest(HondaCarTest):
+  """
+  The 2026 Pilot with openpilot longitudinal: the car code, a radar and a camera that behave as the car's do, and the
+  panda's real safety code. The car's frames go to the car code and to the panda, and whatever the car code sends goes
+  through the panda.
+
+  As on the car, the panda starts in its diagnostic mode with the relay closed, so the camera's frames are on the car's
+  side. Opening the relay sets the car's safety mode, and the panda's 1 Hz tick then starts its check for a radar that
+  is still transmitting.
+  """
+  ALPHA_LONG = True
+  PT_ADDRS = (0x1BE,)  # this car has the alternate brake message
+  # The panda's tick runs free of the mode change: the first one comes this many frames after it, anywhere in a second.
+  # The check for a radar that is still transmitting starts with the second, so here as late as it can
+  PANDA_TICK_FRAME = 99
+
+  def _setup(self, car):
+    super()._setup(car)
+    self.safety = libsafety_py.libsafety
+    self.safety.set_current_safety_param_sp(self.CP_SP.safetyParam)
+    self._set_safety_mode(SafetyModel.elm327, 0)
+    self.relay_open = False
+    self.mode_frame = 0
+    self.radar_transmitting = True
+    self.radar_in_session = False
+    self.radar_ignores = 0  # this many requests to stop transmitting go unheard
+    self.radar_last_frame = -1
+    self.buttons = 0
+    self.speed = 0.0  # m/s
+    self.cruise_fault = 0
+    self.v_cruise = 255.0  # km/h, openpilot's set speed; 255 for none
+    self.sent = []     # (frame, address, data, bus) of every frame the car code sent
+    self.refused = []  # those the panda refused
+
+  def _car_frames_read(self):
+    # openpilot writes its set speed into the car state before the controls step
+    self.CI.CS.out.vCruise = self.v_cruise
+
+  def _set_safety_mode(self, model, param):
+    self.assertEqual(0, self.safety.set_safety_hooks(model, param))
+    self.safety.set_timer(0)
+
+  def _open_relay(self, safety_param=None):
+    cfg = self.CP.safetyConfigs[-1]
+    self._set_safety_mode(cfg.safetyModel.raw, cfg.safetyParam if safety_param is None else safety_param)
+    self.relay_open = True
+    self.mode_frame = self.frame
+    self.refused = []  # in its diagnostic mode the panda let none of the car code's frames through
+
+  def _car_frames(self):
+    make, pt, radar_bus = self.car_packer.make_can_msg, self.CAN.pt, self.CAN.radar
+    kph = self.speed * 3.6
+    frames = super()._car_frames() + [
+      make("ENGINE_DATA", pt, {"XMISSION_SPEED": kph}),
+      make("WHEEL_SPEEDS", pt, {f"WHEEL_SPEED_{wheel}": kph for wheel in ("FL", "FR", "RL", "RR")}),
+      make("POWERTRAIN_DATA", pt, {}),
+      make("SCM_FEEDBACK", pt, {"MAIN_ON": 1}),
+      make("BRAKE_MODULE", pt, {"CRUISE_FAULT": self.cruise_fault}),
+    ]
+    if not self.relay_open:
+      frames.append(make("STEERING_CONTROL", pt, {}))  # the camera's
+    if self.radar_transmitting and self.frame % 2 == 0:
+      frames.append(make("ACC_CONTROL", pt, {"GAS_COMMAND": -30000}))
+      self.radar_last_frame = self.frame
+    if self.frame % 20 == 0:
+      frames.append(make("RADAR_REFERENCE", pt, {}))
+    if self.frame % 4 == 2:
+      frames.append(make("SCM_BUTTONS", pt, {"CRUISE_BUTTONS": self.buttons, "AMBIENT_LIGHT_MAYBE": 130, "ONES_BOH": 1}))
+    for addr, dat, bus in frames:
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+
+    # the radar's own bus, which the panda has no rule for
+    for name, every in (("RADAR_TIMING_1HZ", 100), ("RADAR_TIMING_10HZ", 10), ("RADAR_TIMING_50HZ", 2)):
+      if self.frame % every == 0:
+        frames.append(make(name, radar_bus, {}))
+    return frames
+
+  def _step(self, CC=None, CC_SP=None):
+    if self.relay_open and (self.frame - self.mode_frame) % 100 == self.PANDA_TICK_FRAME:
+      self.safety.safety_tick()
+    nanos, sendcan = super()._step(CC, CC_SP)
+    for addr, dat, bus in sendcan:
+      self.sent.append((self.frame - 1, addr, bytes(dat), bus))
+      if not self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)):
+        # the copy of the car's buttons for the camera is refused until the panda has seen the car's own in its new mode
+        if not (addr == 0x296 and self.frame - 1 - self.mode_frame < 4):
+          self.refused.append(self.sent[-1])
+      elif (addr, bus) == (RADAR_ADDR, self.CAN.pt):
+        self._radar_hears(bytes(dat))
+    return nanos, sendcan
+
+  def _radar_hears(self, request):
+    if request == EXTENDED_SESSION:
+      self.radar_in_session = True
+    elif request == STOP_TRANSMITTING and self.radar_in_session:
+      if self.radar_ignores > 0:
+        self.radar_ignores -= 1
+      else:
+        self.radar_transmitting = False
+
+  def _run(self, frames, CC=None):
+    first = len(self.sent)
+    for _ in range(frames):
+      self._step(CC)
+    return self.sent[first:]
+
+  def _start(self):
+    """Up to the radar silenced and openpilot's messages flowing"""
+    self._run(100)
+    self._open_relay()
+    self._run(100)
+    self.assertFalse(self.radar_transmitting)
+    self.assertEqual([], self.refused)
+
+  def _engage(self):
+    """The driver presses and lets go of SET: the panda allows controls"""
+    self.buttons = 3
+    self._run(8)
+    self.buttons = 0
+    self._run(8)
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def _addr(self, name):
+    return self.car_packer.dbc.name_to_msg[name].address
+
+  def _decoded(self, sent, name, bus):
+    addr = self._addr(name)
+    return [dict(self._decode(name, bus, addr, dat, int((frame + 1) * DT_CTRL * 1e9)), frame=frame) for frame, a, dat, b in sent if (a, b) == (addr, bus)]
+
+  @staticmethod
+  def _long(accel, state=LongCtrlState.pid):
+    return structs.CarControl(enabled=True, longActive=True, actuators=structs.CarControl.Actuators(accel=accel, longControlState=state))
+
+
+class TestHondaCanfdLongStartUp(CanfdLongCarTest):
+  THIRD_REQUEST_IN_TIME = True
+
+  def _radar_requests(self, sent):
+    return [(frame, dat) for frame, addr, dat, bus in sent if addr == RADAR_ADDR]
+
+  def _in_the_radars_place(self, sent):
+    addrs = {self._addr(name) for name in (*ACC_MSGS, *DISPLAY_MSGS)}
+    return [(frame, hex(addr), bus) for frame, addr, _, bus in sent if addr in addrs]
+
+  def test_nothing_while_the_relay_is_closed(self):
+    # the camera's frames are on the car's side: the relay is closed, and the radar is left alone
+    sent = self._run(RELAY_OPEN_FRAMES - 1)
+    self.assertEqual([], self._radar_requests(sent))
+    self.assertEqual([], self._in_the_radars_place(sent))
+    self.assertTrue(self.radar_transmitting)
+
+  def test_radar_silenced_once_the_relay_opens(self):
+    self._run(100)
+    self._open_relay()
+    opened = self.frame
+    sent = self._run(300)
+
+    # the session, then the request, a few frames after the camera's last frame on the car's side
+    requests = self._radar_requests(sent)
+    session_frame = opened + CAMERA_GONE_FRAMES - 1
+    self.assertEqual([(session_frame, EXTENDED_SESSION), (session_frame + 5, STOP_TRANSMITTING)], requests[:2])
+    self.assertFalse(self.radar_transmitting)
+
+    # openpilot's gas and brake command takes over within two of the radar's periods, and nothing overlaps the radar
+    own = self._in_the_radars_place(sent)
+    self.assertEqual(self.radar_last_frame + RADAR_SILENT_FRAMES, own[0][0])
+    self.assertTrue((own[0][0], hex(self._addr("ACC_CONTROL")), self.CAN.pt) in own)
+    self.assertLessEqual(own[0][0] - self.radar_last_frame, 4)
+
+    # from then on only tester present, every 100 ms, which keeps the radar silent
+    self.assertEqual([TESTER_PRESENT] * 28, [dat for _, dat in requests[2:]])
+    self.assertEqual({10}, {b - a for (a, _), (b, _) in zip(requests[2:], requests[3:], strict=False)})
+
+    # the panda let everything through, and its check for a radar that still transmits found none
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
+
+  def _requests_to_a_radar_that_ignores(self, ignored):
+    self.radar_ignores = ignored
+    self._run(100)
+    self._open_relay()
+    requests = self._radar_requests(self._run(140))
+    first = requests[0][0]
+    expected = [(first + 50 * i + offset, dat) for i in range(ignored + 1) for offset, dat in ((0, EXTENDED_SESSION), (5, STOP_TRANSMITTING))]
+    self.assertEqual(expected, requests[:len(expected)])
+    return requests[len(expected):]
+
+  def test_request_repeated_until_the_radar_is_silent(self):
+    # the second request goes out 0.6 s after the relay opened, before the panda's check can have started
+    later = self._requests_to_a_radar_that_ignores(1)
+    self.assertFalse(self.radar_transmitting)
+    self.assertEqual({TESTER_PRESENT}, {dat for _, dat in later})
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
+
+  def test_third_request_races_the_pandas_check(self):
+    # The third request goes out 1.1 s after the relay opened. The panda's check for a radar that still transmits
+    # starts with its second tick after the mode change, 1 to 2 s after it. Where the check comes first, the panda
+    # takes the radar's command for a relay fault and lets nothing more through, the third request included
+    self._requests_to_a_radar_that_ignores(2)
+    self.assertEqual(self.THIRD_REQUEST_IN_TIME, not self.radar_transmitting)
+    self.assertEqual(self.THIRD_REQUEST_IN_TIME, not self.safety.get_relay_malfunction())
+
+  def test_radar_left_alone_if_the_panda_refuses(self):
+    # a panda that doesn't allow openpilot longitudinal stays in the stock mode: the requests are refused, the radar
+    # keeps transmitting, and openpilot sends nothing in its place
+    self._run(100)
+    self._open_relay(HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE)
+    sent = self._run(300)
+    self.assertTrue(self.radar_transmitting)
+    self.assertEqual([], self._in_the_radars_place(sent))
+    self.assertEqual({hex(RADAR_ADDR)}, {hex(addr) for _, addr, _, _ in self.refused})
+
+  def test_relay_counts_as_open_without_a_camera(self):
+    # the camera was never seen on the car's side, as after a restart on the road: the relay counts as open after 5 s
+    self._open_relay()
+    requests = self._radar_requests(self._run(RELAY_OPEN_FRAMES + 20))
+    self.assertEqual([(RELAY_OPEN_FRAMES - 1, EXTENDED_SESSION), (RELAY_OPEN_FRAMES + 4, STOP_TRANSMITTING)], requests[:2])
+
+  def test_radar_transmitting_again(self):
+    # The radar comes back on the road (it missed tester present, or restarted). openpilot stops sending in its place
+    # at once. The panda sees the radar's gas and brake command where only openpilot's should be, takes it for a
+    # relay fault and lets nothing more through: the requests to silence the radar again are refused too
+    self._start()
+    self._run(200)
+    self.assertEqual([], self.refused)
+    self.radar_transmitting, self.radar_in_session = True, False
+    back = self.frame
+    sent = self._run(100)
+    self.assertEqual([], [frame for frame, _, _ in self._in_the_radars_place(sent) if frame > back])
+    self.assertTrue(self.safety.get_relay_malfunction())
+    self.assertEqual({EXTENDED_SESSION, STOP_TRANSMITTING}, {dat for _, dat in self._radar_requests(sent)})
+    self.assertTrue(self.radar_transmitting)
+    self.assertEqual(sent, self.refused)
+
+  def test_nothing_sent_at_start_up(self):
+    # the radar is not silenced before the panda is in the car's safety mode
+    sent = []
+    self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], sent.extend)
+    self.assertEqual([], sent)
+
+
+class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):
+  """The same start-ups with the panda's first tick right at the mode change: its check starts as early as it can"""
+  PANDA_TICK_FRAME = 0
+  THIRD_REQUEST_IN_TIME = False
+
+
+class TestHondaCanfdLongStockCruise(HondaCarTest):
+  PT_ADDRS = (0x1BE,)
+
+  def test_radar_left_alone(self):
+    # with the car's own cruise: nothing to the radar and nothing in its place, whatever is on the bus
+    for car in sorted(HONDA_BOSCH_CANFD):
+      self._setup(car)
+      sent = []
+      for _ in range(RELAY_OPEN_FRAMES + 100):
+        sent += self._step(structs.CarControl(enabled=True, longActive=True))[1]
+      addrs = {addr for addr, _, _ in sent}
+      names = {name for name in (*ACC_MSGS, *DISPLAY_MSGS) if self.car_packer.dbc.name_to_msg[name].address in addrs}
+      self.assertEqual(set(), names, car)
+      self.assertNotIn(RADAR_ADDR, addrs, car)
+      self.assertIsNone(self.CI.CS.radar_watch, car)
+      sent = []
+      self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], sent.extend)
+      self.assertEqual([], sent, car)
+
+
+class TestHondaCanfdLongMessages(CanfdLongCarTest):
+  def setUp(self):
+    super().setUp()
+    self._start()
+
+  def test_each_at_the_radars_rate(self):
+    sent = self._run(200)
+    for name, rate in ACC_MSGS.items():
+      self.assertEqual(2 * rate, len(self._decoded(sent, name, self.CAN.pt)), name)
+      self.assertEqual([], self._decoded(sent, name, self.CAN.camera), name)
+    for name, rate in DISPLAY_MSGS.items():
+      to_car, to_camera = self._decoded(sent, name, self.CAN.pt), self._decoded(sent, name, self.CAN.camera)
+      self.assertEqual(2 * rate, len(to_car), name)
+      self.assertEqual(to_car, to_camera, name)  # the camera gets the same frame, counter and all
+    self.assertEqual([], self.refused)
+
+  def test_each_at_the_radars_time(self):
+    # the radar sends each message at a set time after a reference message that keeps coming while it is silent;
+    # openpilot's are sent one frame before that
+    sent = self._run(200)
+    for name, period, after in (("RADAR_LEAD", 20, 11), ("RADAR_LEAD2", 20, 11), ("RADAR_HUD_CANFD", 10, 9), ("ACC_HUD", 10, 9),
+                                ("BOSCH_SUPPLEMENTAL_CANFD", 100, 99), ("LANE_PATH", 2, 1), ("HUD_OBJECTS", 2, 1)):
+      self.assertEqual({after}, {msg["frame"] % period for msg in self._decoded(sent, name, self.CAN.pt)}, name)
+
+  def test_lane_and_cars_take_turns_through_the_slots(self):
+    sent = self._run(200)
+    lane = [msg["MUX"] for msg in self._decoded(sent, "LANE_PATH", self.CAN.pt)]
+    start = MUX_SEQUENCE.index(lane[0])
+    self.assertEqual([MUX_SEQUENCE[(start + i) % 40] for i in range(100)], lane)
+    self.assertEqual(lane, [msg["MUX"] for msg in self._decoded(sent, "HUD_OBJECTS", self.CAN.pt)])
+
+  def test_radar_lead_repeats_the_reference_counter(self):
+    # the car's reference message counts 0-3; the frame before each RADAR_LEAD is its last one
+    leads = self._decoded(self._run(200), "RADAR_LEAD", self.CAN.pt)
+    counters = [msg["CNTR_REF"] for msg in leads]
+    self.assertEqual([(counters[0] + i) % 4 for i in range(10)], counters)
+    for msg in leads:
+      self.assertEqual((1, 140), (msg["SET_ME_X01"], msg["TARGET_SPEED_MAYBE"]))
+
+  def test_fixed_content(self):
+    sent = self._run(200)
+    for msg in self._decoded(sent, "RADAR_LEAD2", self.CAN.pt):
+      self.assertEqual((0x88, 0x78, 0), (msg["SET_ME_X88"], msg["SET_ME_X78"], msg["LEAD_DISTANCE_MAYBE"]))
+    for msg in self._decoded(sent, "BOSCH_SUPPLEMENTAL_CANFD", self.CAN.pt):
+      self.assertEqual((0x01, 0x41), (msg["SET_ME_X01"], msg["SET_ME_X41"]))
+    for msg in self._decoded(sent, "ACC_CONTROL_ON", self.CAN.pt):
+      self.assertEqual(0, msg["CONTROL_ON"])
+
+  def test_no_lane_and_no_cars(self):
+    sent = self._run(200)
+    for msg in self._decoded(sent, "LANE_PATH", self.CAN.pt):
+      first = ((msg["MUX"] - 1) % 16) * 4
+      expected = [0 if first + i < NO_LANE_POINTS else NO_POINT for i in range(4)]
+      self.assertEqual(expected, [msg[f"PATH_OFFSET_{i + 1}"] for i in range(4)])
+    for msg in self._decoded(sent, "HUD_OBJECTS", self.CAN.pt):
+      self.assertEqual((0, 0, -1, -128), (msg["OBJECT_ID"], msg["IS_LEAD_CAR"], msg["CAR_TYPE"], msg["ROTATION"]))
+      self.assertAlmostEqual(196.9, msg["LONG_DIST"], places=1)
+      self.assertAlmostEqual(204.7, msg["LAT_DIST"], places=1)
+    for msg in self._decoded(sent, "RADAR_LEAD", self.CAN.pt):
+      self.assertEqual((NO_LANE_POINTS, 0, 0), (msg["LANE_PATH_LENGTH"], msg["LEFT_LANE"], msg["RIGHT_LANE"]))
+
+class TestHondaCanfdLongGasBrake(CanfdLongCarTest):
+  def setUp(self):
+    super().setUp()
+    self._start()
+
+  def _acc(self, frames, CC=None):
+    sent = self._run(frames, CC)
+    return self._decoded(sent, "ACC_CONTROL", self.CAN.pt), sent
+
+  def test_not_engaged(self):
+    acc, sent = self._acc(100)
+    for msg in acc:
+      self.assertEqual((0, -30000, 0.0, 0, 0, 0), (msg["CONTROL_ON"], msg["GAS_COMMAND"], msg["ACCEL_COMMAND"], msg["BRAKE_REQUEST"],
+                                                   msg["STANDSTILL"], msg["STANDSTILL_RELEASE"]))
+      self.assertEqual((0, 0, 0), (msg["AEB_STATUS"], msg["AEB_PREPARE"], msg["AEB_BRAKING"]))
+    for msg in self._decoded(sent, "RADAR_HUD_CANFD", self.CAN.pt):
+      self.assertEqual((0, 0, 1, 1), (msg["ACC_ON"], msg["CMBS_ENABLED_MAYBE"], msg["SET_ME_X01"], msg["SET_ME_X01_2"]))
+    for msg in self._decoded(sent, "ACC_HUD", self.CAN.pt):
+      self.assertEqual((0, 255, 0, 0), (msg["ACC_ON"], msg["CRUISE_SPEED"], msg["SET_ME_X01"], msg["SET_ME_X01_2"]))
+
+  def test_gas(self):
+    self._engage()
+    acc, _ = self._acc(100, self._long(1.0, LongCtrlState.off))
+    self.assertEqual([float(min(GAS_STEP_MAX * (i + 1), 800)) for i in range(50)], [msg["GAS_COMMAND"] for msg in acc])
+    for msg in acc:
+      self.assertEqual((5, 1.0, 0, 0, 1), (msg["CONTROL_ON"], msg["ACCEL_COMMAND"], msg["BRAKE_REQUEST"], msg["STANDSTILL"], msg["STANDSTILL_RELEASE"]))
+    self.assertEqual([], self.refused)
+
+  def test_brake(self):
+    self._engage()
+    acc, _ = self._acc(100, self._long(-1.5, LongCtrlState.off))
+    for msg in acc:
+      self.assertEqual((5, -30000, -1.5, 1), (msg["CONTROL_ON"], msg["GAS_COMMAND"], msg["ACCEL_COMMAND"], msg["BRAKE_REQUEST"]))
+    self.assertEqual([], self.refused)
+
+  def test_gas_and_brake_go_by_the_pedal_force(self):
+    # holding speed uphill takes gas at zero acceleration, and a little braking downhill
+    self._engage()
+    self.speed = 20.0
+    for pitch, gas, brake in ((0.05, True, 0), (-0.05, False, 1)):
+      CC = self._long(0.0, LongCtrlState.off)
+      CC.orientationNED = [0.0, pitch, 0.0]
+      acc, _ = self._acc(100, CC)
+      self.assertEqual((gas, brake, 0.0), (acc[-1]["GAS_COMMAND"] > 0, acc[-1]["BRAKE_REQUEST"], acc[-1]["ACCEL_COMMAND"]))
+    self.assertEqual([], self.refused)
+
+  def test_stopping_and_starting(self):
+    self._engage()
+    acc, _ = self._acc(100, self._long(-1.0, LongCtrlState.stopping))
+    self.assertEqual({(1, 0)}, {(msg["STANDSTILL"], msg["STANDSTILL_RELEASE"]) for msg in acc})
+    self.assertTrue(np.allclose([-0.002 * (i + 1) for i in range(50)], [msg["ACCEL_COMMAND"] for msg in acc], atol=0.006))
+    acc, _ = self._acc(100, self._long(1.0, LongCtrlState.starting))
+    self.assertEqual({(0, 1)}, {(msg["STANDSTILL"], msg["STANDSTILL_RELEASE"]) for msg in acc})
+    self.assertEqual([], self.refused)
+
+  def test_reported_back(self):
+    self._engage()
+    self._run(10, self._long(-1.5, LongCtrlState.off))
+    actuators, _ = self.CI.apply(self._long(-1.5, LongCtrlState.off).as_reader(), structs.CarControlSP(), 0)
+    self.assertAlmostEqual(-1.5, actuators.accel)
+    # the learned values, where nothing else is reported on this car
+    self.assertEqual((0.0, 1.0, 1.0), (actuators.speed, actuators.gas, actuators.brake))
+    for _ in range(2):  # the gas and brake step is every second frame
+      actuators, _ = self.CI.apply(structs.CarControl().as_reader(), structs.CarControlSP(), 0)
+    self.assertEqual(0.0, actuators.accel)
+
+  def test_dash_shows_engaged_and_the_set_speed(self):
+    self._engage()
+    CC = self._long(0.0, LongCtrlState.off)
+    CC.hudControl.setSpeed = 30.0
+    self.v_cruise = 108.0
+    sent = self._run(400, CC)
+    hud = self._decoded(sent, "RADAR_HUD_CANFD", self.CAN.pt)
+    self.assertEqual({1}, {msg["ACC_ON"] for msg in hud})
+    # raised for 3 s after engaging, as the radar does
+    self.assertEqual([1] * 30 + [0] * 10, [msg["CMBS_ENABLED_MAYBE"] for msg in hud])
+    for msg in self._decoded(sent, "ACC_HUD", self.CAN.pt):
+      self.assertEqual((1, 1, 1), (msg["ACC_ON"], msg["SET_ME_X01"], msg["SET_ME_X01_2"]))
+      self.assertNotEqual(255, msg["CRUISE_SPEED"])
+    self.assertEqual({5}, {msg["CONTROL_ON"] for msg in self._decoded(sent, "ACC_CONTROL", self.CAN.pt)})
+    # no set speed yet: dashes
+    self.v_cruise = 255.0
+    self.assertEqual({255}, {msg["CRUISE_SPEED"] for msg in self._decoded(self._run(100, CC), "ACC_HUD", self.CAN.pt)})
+    self.assertEqual([], self.refused)
+
+
+class TestHondaCanfdLongEveryCar(CanfdLongCarTest):
+  """The other CAN FD Hondas go through the same start-up and send the same commands as the 2026 Pilot"""
+
+  def test_start_up_gas_and_brake(self):
+    for car in sorted(HONDA_BOSCH_CANFD - {self.CAR}):
+      self._setup(car)
+      self._start()
+      self._engage()
+      # full acceleration: the gas command climbs to the top of this car's range, and the panda lets it through
+      acc = self._decoded(self._run(100, self._long(2.0, LongCtrlState.off)), "ACC_CONTROL", self.CAN.pt)
+      self.assertEqual(50, len(acc), car)
+      gas_max = float(self.CI.CC.params.BOSCH_GAS_LOOKUP_V[1])
+      self.assertEqual((gas_max, 2.0, 0), (acc[-1]["GAS_COMMAND"], acc[-1]["ACCEL_COMMAND"], acc[-1]["BRAKE_REQUEST"]), car)
+      acc = self._decoded(self._run(100, self._long(-3.5, LongCtrlState.off)), "ACC_CONTROL", self.CAN.pt)
+      self.assertEqual((-30000, -3.5, 1), (acc[-1]["GAS_COMMAND"], acc[-1]["ACCEL_COMMAND"], acc[-1]["BRAKE_REQUEST"]), car)
+      self.assertEqual([], self.refused, car)
+
+
+class TestHondaCanfdLongCarState(CanfdLongCarTest):
+  def _state(self, frames, CC=None):
+    self._run(frames, CC)
+    return self.CI.CS.out
+
+  def test_cruise_fault(self):
+    self._start()
+    self.assertFalse(self._state(100, None).accFaulted)
+    self.assertTrue(self.CI.CS.out.cruiseState.available)
+    self.cruise_fault = 1
+    out = self._state(2, None)
+    self.assertTrue(out.accFaulted)
+    self.assertTrue(out.cruiseState.available)
 
 
 if __name__ == "__main__":
