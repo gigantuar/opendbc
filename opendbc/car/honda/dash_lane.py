@@ -46,18 +46,17 @@ class DashLane:
 
   def _center(self, model):
     """The lane's center as (x, y) from the model's two nearest lane lines, y to the right; None if neither is trusted"""
-    if model is None:
-      return None
-    lines, probs = model.laneLines, model.laneLineProbs
-    if len(lines) < 3 or len(probs) < 3 or len(lines[1].x) == 0:
-      return None
-
-    left = probs[1] >= (LINE_OFF_PROB if self._left_trusted else LINE_ON_PROB)
-    right = probs[2] >= (LINE_OFF_PROB if self._right_trusted else LINE_ON_PROB)
+    left = right = False
+    if model is not None and len(model.laneLines) >= 3 and len(model.laneLineProbs) >= 3 and len(model.laneLines[1].x) > 0:
+      probs = model.laneLineProbs
+      left = probs[1] >= (LINE_OFF_PROB if self._left_trusted else LINE_ON_PROB)
+      right = probs[2] >= (LINE_OFF_PROB if self._right_trusted else LINE_ON_PROB)
+    # a line that is lost has to reach the higher probability again, also when both are lost together
+    self._left_trusted, self._right_trusted = left, right
     if not (left or right):
       return None
-    self._left_trusted, self._right_trusted = left, right
 
+    lines = model.laneLines
     y_left, y_right = np.array(lines[1].y), np.array(lines[2].y)
     if left and right:
       y = (y_left + y_right) / 2.0
@@ -70,15 +69,15 @@ class DashLane:
   def update(self, model, v_ego: float) -> None:
     """`model` is openpilot's modelV2, or None while there is none"""
     center = self._center(model)
-    self.left_line = center is not None and self._left_trusted
-    self.right_line = center is not None and self._right_trusted
-
     if center is None or center[0].size < 2 or center[0].max() < DISTANCES[-1]:
+      # no lane is drawn, so no line is reported either
+      self.left_line = self.right_line = False
       self._drawn = None
       self.offsets = self._ended_after(IDLE_POINTS, [0] * IDLE_POINTS)
       self.length = IDLE_POINTS
       return
 
+    self.left_line, self.right_line = self._left_trusted, self._right_trusted
     # the radar's offsets are to the left
     target = np.clip(np.round(-GAIN * np.interp(DISTANCES, *center)), -OFFSET_MAX, OFFSET_MAX)
     if self._drawn is None:
