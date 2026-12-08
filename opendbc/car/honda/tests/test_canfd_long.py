@@ -6,10 +6,11 @@ import numpy as np
 
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
+from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.canfd_long import ALL_MODULES_ADDR, CAMERA_GONE_FRAMES, CLEAR_FAULT_CODES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
-                                         GAS_STEP_MAX, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, \
+                                         GAS_STEP_MAX, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_CONTROL_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, \
                                          GasBrake, RadarStandIn, Tick, clear_fault_codes
 from opendbc.car.honda.carstate import STARTUP_FAULT_FRAMES
 from opendbc.car.honda.dash_lane import DISTANCES, GAIN, HALF_LANE, IDLE_POINTS, MAX_POINTS, NO_POINT, POINTS, SLEW_STEP, DashLane
@@ -594,9 +595,12 @@ class CanfdLongCarTest(HondaCarTest):
         frames.append(make(name, radar_bus, {}))
     return frames
 
-  def _step(self, CC=None, CC_SP=None):
+  def _panda_tick(self):
     if self.relay_open and (self.frame - self.mode_frame) % 100 == self.PANDA_TICK_FRAME:
       self.safety.safety_tick()
+
+  def _step(self, CC=None, CC_SP=None):
+    self._panda_tick()
     nanos, sendcan = super()._step(CC, CC_SP)
     for addr, dat, bus in sendcan:
       self.sent.append((self.frame - 1, addr, bytes(dat), bus))
@@ -616,6 +620,14 @@ class CanfdLongCarTest(HondaCarTest):
         self.radar_ignores -= 1
       else:
         self.radar_transmitting = False
+
+  def _before_controls(self, frames):
+    """The car process before controls start: the car's frames are read and nothing is sent"""
+    for _ in range(frames):
+      self._panda_tick()
+      nanos = int((self.frame + 1) * DT_CTRL * 1e9)
+      self.CI.update([(nanos, [CanData(addr, dat, bus) for addr, dat, bus in self._car_frames()])])
+      self.frame += 1
 
   def _run(self, frames, CC=None):
     first = len(self.sent)
@@ -662,11 +674,33 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
     return [(frame, hex(addr), bus) for frame, addr, _, bus in sent if addr in addrs]
 
   def test_nothing_while_the_relay_is_closed(self):
-    # the camera's frames are on the car's side: the relay is closed, and the radar is left alone
-    sent = self._run(RELAY_OPEN_FRAMES - 1)
+    # the camera's frames are on the car's side: the relay is closed, and the radar is left alone for as long as it is
+    sent = self._run(1000)
     self.assertEqual([], self._radar_requests(sent))
     self.assertEqual([], self._in_the_radars_place(sent))
     self.assertTrue(self.radar_transmitting)
+
+  def test_radar_left_alone_until_the_relay_opens(self):
+    # As on the car: the car process has run for seconds when controls start, and the relay opens some time after that.
+    # The radar is told to stop only then, so that openpilot's commands, which the panda lets through from that moment
+    # on, follow the radar's last without a gap
+    self._before_controls(800)
+    controls_started = self.frame
+    sent = self._run(15)
+    self.assertEqual([], self._radar_requests(sent))
+    self.assertEqual([], self._in_the_radars_place(sent))
+
+    self._open_relay()
+    opened = self.frame
+    sent = self._run(100)
+    requests = self._radar_requests(sent)
+    self.assertEqual(opened - controls_started, 15)
+    self.assertEqual([(opened + CAMERA_GONE_FRAMES - 1, EXTENDED_SESSION), (opened + CAMERA_GONE_FRAMES + 4, STOP_TRANSMITTING)], requests[:2])
+    self.assertFalse(self.radar_transmitting)
+    own = self._in_the_radars_place(sent)
+    self.assertEqual(self.radar_last_frame + RADAR_SILENT_FRAMES, own[0][0])
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
 
   def test_radar_silenced_once_the_relay_opens(self):
     self._run(100)
@@ -731,10 +765,26 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
     self.assertEqual({hex(RADAR_ADDR)}, {hex(addr) for _, addr, _, _ in self.refused})
 
   def test_relay_counts_as_open_without_a_camera(self):
-    # the camera was never seen on the car's side, as after a restart on the road: the relay counts as open after 5 s
+    # The camera was never seen on the car's side, so it can't show the relay opening: the relay counts as open after
+    # half a second of controls, which is in time for the panda's check for a radar that still transmits
     self._open_relay()
-    requests = self._radar_requests(self._run(RELAY_OPEN_FRAMES + 20))
-    self.assertEqual([(RELAY_OPEN_FRAMES - 1, EXTENDED_SESSION), (RELAY_OPEN_FRAMES + 4, STOP_TRANSMITTING)], requests[:2])
+    requests = self._radar_requests(self._run(RELAY_OPEN_CONTROL_FRAMES + 20))
+    self.assertEqual([(RELAY_OPEN_CONTROL_FRAMES, EXTENDED_SESSION), (RELAY_OPEN_CONTROL_FRAMES + 5, STOP_TRANSMITTING)], requests[:2])
+    self.assertFalse(self.radar_transmitting)
+    self._run(300)
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
+
+  def test_relay_open_long_before_controls(self):
+    # The car process restarted on the road with the radar transmitting: by the time controls start the panda has
+    # seen the radar's commands in the car's mode and lets nothing through. The requests are made all the same
+    self._open_relay()
+    self._before_controls(300)
+    requests = self._radar_requests(self._run(RELAY_OPEN_CONTROL_FRAMES + 20))
+    first = 300 + RELAY_OPEN_CONTROL_FRAMES
+    self.assertEqual([(first, EXTENDED_SESSION), (first + 5, STOP_TRANSMITTING)], requests[:2])
+    self.assertTrue(self.safety.get_relay_malfunction())
+    self.assertTrue(self.radar_transmitting)
 
   def test_radar_transmitting_again(self):
     # The radar comes back on the road (it missed tester present, or restarted). openpilot stops sending in its place
@@ -774,7 +824,7 @@ class TestHondaCanfdLongStockCruise(HondaCarTest):
     for car in sorted(HONDA_BOSCH_CANFD):
       self._setup(car)
       sent = []
-      for _ in range(RELAY_OPEN_FRAMES + 100):
+      for _ in range(600):
         sent += self._step(structs.CarControl(enabled=True, longActive=True))[1]
       addrs = {addr for addr, _, _ in sent}
       names = {name for name in (*ACC_MSGS, *DISPLAY_MSGS) if self.car_packer.dbc.name_to_msg[name].address in addrs}
