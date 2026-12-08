@@ -14,16 +14,20 @@ import numpy as np
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, make_tester_present_msg, structs
 from opendbc.car.can_definitions import CanData
+from opendbc.car.carlog import carlog
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import hondacan
+from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 RADAR_ADDR = 0x18DAB0F1
+ALL_MODULES_ADDR = 0x18DB33F1  # the address every module on a bus listens to
 
 # diagnostic requests, as the single frames they fit in
 EXTENDED_SESSION = b'\x02\x10\x03\x00\x00\x00\x00\x00'
 STOP_TRANSMITTING = b'\x03\x28\x83\x03\x00\x00\x00\x00'  # communication control: no receiving, no sending; no reply wanted
+CLEAR_FAULT_CODES = b'\x04\x14\xff\xff\xff\x00\x00\x00'
 
 # The radar sends ACC_CONTROL every 2 control frames. After this many frames without one it has stopped transmitting
 RADAR_SILENT_FRAMES = 4
@@ -108,6 +112,33 @@ class RadarWatch:
     self._camera_seen = self._camera_seen or camera_arrived
     self._frames_without_camera = 0 if camera_arrived else self._frames_without_camera + 1
     self.relay_open = (self._camera_seen and self._frames_without_camera >= CAMERA_GONE_FRAMES) or self._frames >= RELAY_OPEN_FRAMES
+
+
+def clear_fault_codes(can_recv, can_send, pt_bus: int, camera_bus: int) -> None:
+  """
+  Before a drive: clear the stored fault codes of every module, then those of the radar.
+
+  When the radar goes quiet the brake module stores a lost-communication code. Once that code is confirmed from an
+  earlier drive, the next detection makes the brake module report a cruise fault as soon as the radar is silenced.
+  Clearing all codes before each drive keeps it from being confirmed. This erases genuine fault codes too.
+  """
+  for bus in (pt_bus, camera_bus):
+    carlog.warning(f"clearing the fault codes of every module on bus {bus}")
+    can_send([CanData(ALL_MODULES_ADDR, CLEAR_FAULT_CODES, bus)])
+
+  carlog.warning("clearing the radar's fault codes")
+  for i in range(10):
+    try:
+      query = IsoTpParallelQuery(can_send, can_recv, pt_bus, [(RADAR_ADDR, None)], [b'\x10\x03'], [b'\x50\x03'])
+      for _, _ in query.get_data(0.1).items():
+        query = IsoTpParallelQuery(can_send, can_recv, pt_bus, [(RADAR_ADDR, None)], [b'\x14\xff\xff\xff'], [b'\x54'])
+        query.get_data(0.1)
+        carlog.warning("the radar's fault codes are cleared")
+        return
+    except Exception:
+      carlog.exception("exception while clearing the radar's fault codes")
+    carlog.error(f"clearing the radar's fault codes: retry ({i + 1})")
+  carlog.error("the radar's fault codes were not cleared")
 
 
 class RadarStandIn:
