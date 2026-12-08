@@ -9,9 +9,12 @@ from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.canfd_long import ALL_MODULES_ADDR, CAMERA_GONE_FRAMES, CLEAR_FAULT_CODES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
-                                         GAS_STEP_MAX, NO_LANE_POINTS, NO_POINT, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, \
-                                         STOP_TRANSMITTING, WIND_FACTOR, GasBrake, RadarStandIn, Tick, clear_fault_codes
+                                         GAS_STEP_MAX, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, \
+                                         GasBrake, RadarStandIn, Tick, clear_fault_codes
 from opendbc.car.honda.carstate import STARTUP_FAULT_FRAMES
+from opendbc.car.honda.dash_lane import DISTANCES, GAIN, HALF_LANE, IDLE_POINTS, MAX_POINTS, NO_POINT, POINTS, SLEW_STEP, DashLane
+from opendbc.car.honda.dash_objects import CAR as CAR_OBJECT, LEAD_HOLD_TIME, MAX_OBJECT_ID, CarIdentity, DashObjects, Lead, Smoother, \
+                                           lateral_scale, leads_from_model, rotation
 from opendbc.car.honda.tests.test_honda import HondaCarTest
 from opendbc.car.honda.values import CAR, DBC, HONDA_BOSCH_CANFD, CarControllerParams, HondaSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -27,6 +30,18 @@ MUX_SEQUENCE = [*range(1, 11), *range(17, 27), *range(33, 43), *range(49, 59)]
 ACC_MSGS = {"ACC_CONTROL": 50, "ACC_CONTROL_ON": 50, "ACC_HUD": 10}                                   # to the car
 DISPLAY_MSGS = {"RADAR_HUD_CANFD": 10, "BOSCH_SUPPLEMENTAL_CANFD": 1, "RADAR_LEAD": 5, "RADAR_LEAD2": 5,
                 "LANE_PATH": 50, "HUD_OBJECTS": 50}                                                   # to the car and the camera
+
+
+def model_msg(left=-1.75, right=1.75, left_prob=0.9, right_prob=0.9, reach=150.0, leads=()):
+  """A stand-in for openpilot's modelV2: straight lane lines at these lateral positions (m, to the right), and leads
+  as (distance, lateral to the right, speed, probability)"""
+  x = [float(v) for v in np.linspace(0.0, reach, 33)]
+  line = lambda y: SimpleNamespace(x=x, y=[y] * len(x))  # noqa: E731
+  return SimpleNamespace(
+    laneLines=[line(left - 3.5), line(left), line(right), line(right + 3.5)],
+    laneLineProbs=[0.0, left_prob, right_prob, 0.0],
+    leadsV3=[SimpleNamespace(x=[d], y=[y], v=[v], prob=prob) for d, y, v, prob in leads],
+  )
 
 
 class TestHondaChecksum(unittest.TestCase):
@@ -280,6 +295,226 @@ class TestGasBrake(unittest.TestCase):
     CC.orientationNED = []            # not known any more: the last one stays
     self.gas_brake.update(CC, CS, 2)
     self.assertAlmostEqual(math.sin(0.05) * 9.81, self.gas_brake.gas_force, places=3)
+
+
+class TestDashLane(unittest.TestCase):
+  def setUp(self):
+    self.lane = DashLane()
+
+  def _assert_idle(self):
+    # what the radar sends when it draws no lane: six points on the car's center line
+    self.assertEqual([0] * IDLE_POINTS + [NO_POINT] * (POINTS - IDLE_POINTS), self.lane.offsets)
+    self.assertEqual(IDLE_POINTS, self.lane.length)
+
+  def test_no_lane(self):
+    self._assert_idle()
+    for model in (None, model_msg(left_prob=0.2, right_prob=0.2), SimpleNamespace(laneLines=[], laneLineProbs=[], leadsV3=[])):
+      self.lane.update(model, 20.0)
+      self._assert_idle()
+      self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
+    # lines that end before the last point's distance: nothing to draw either
+    self.lane.update(model_msg(reach=90.0), 20.0)
+    self._assert_idle()
+
+  def test_centered_lane(self):
+    self.lane.update(model_msg(), 10.0)
+    length = round(6.74 + 0.862 * 10.0)
+    self.assertEqual([0] * length + [NO_POINT] * (POINTS - length), self.lane.offsets)
+    self.assertEqual((length, True, True), (self.lane.length, self.lane.left_line, self.lane.right_line))
+
+  def test_length_grows_with_speed(self):
+    lengths = []
+    for v_ego in (0.0, 5.0, 10.0, 15.0, 20.0, 40.0):
+      self.lane.update(model_msg(), v_ego)
+      lengths.append(self.lane.length)
+      self.assertEqual(lengths[-1], self.lane.offsets.index(NO_POINT))
+    self.assertEqual([7, 11, 15, 20, MAX_POINTS, MAX_POINTS], lengths)
+
+  def test_offsets_at_the_radars_scale(self):
+    # the lane's center 0.5 m to the right of the car: negative offsets, growing with the distance as the radar's do
+    self.lane.update(model_msg(left=-1.25, right=2.25), 40.0)
+    expected = [int(v) for v in np.round(-GAIN[:MAX_POINTS] * 0.5)]
+    self.assertEqual(expected, self.lane.offsets[:MAX_POINTS])
+    self.assertEqual(-15, expected[0])   # 2 m ahead
+    self.assertLess(expected[-1], -17)   # 57 m ahead
+    self.assertAlmostEqual(2.0, DISTANCES[0])
+    self.assertAlmostEqual(100.0, DISTANCES[-1])
+    # to the left: positive
+    lane = DashLane()
+    lane.update(model_msg(left=-2.25, right=1.25), 40.0)
+    self.assertEqual([-v for v in expected], lane.offsets[:MAX_POINTS])
+
+  def test_one_line(self):
+    # with one line trusted the center is half a lane from it
+    for kwargs, left, right in (({"right_prob": 0.05, "left": -HALF_LANE - 0.5}, True, False), ({"left_prob": 0.05, "right": HALF_LANE - 0.5}, False, True)):
+      lane = DashLane()
+      lane.update(model_msg(**kwargs), 40.0)
+      self.assertEqual((left, right), (lane.left_line, lane.right_line))
+      self.assertEqual([int(v) for v in np.round(GAIN[:MAX_POINTS] * 0.5)], lane.offsets[:MAX_POINTS])
+
+  def test_line_stays_trusted_at_lower_confidence(self):
+    for prob, trusted in [(0.2, False), (0.25, True), (0.15, True), (0.1, True), (0.09, False), (0.2, False)]:
+      self.lane.update(model_msg(left_prob=prob), 10.0)
+      self.assertEqual((trusted, True), (self.lane.left_line, self.lane.right_line), prob)
+
+  def test_moves_gradually(self):
+    self.lane.update(model_msg(), 40.0)
+    # the lane jumps 3 m to the left: each point moves a limited step per update, the far ones for longer
+    shifted = model_msg(left=-4.75, right=-1.25)
+    target = [int(v) for v in np.round(GAIN[:MAX_POINTS] * 3.0)]
+    previous = self.lane.offsets[:MAX_POINTS]
+    for i in range(1, 8):
+      self.lane.update(shifted, 40.0)
+      offsets = self.lane.offsets[:MAX_POINTS]
+      self.assertEqual([min(round(SLEW_STEP * i), t) for t in target], offsets)
+      self.assertTrue(all(0 <= now - before <= math.ceil(SLEW_STEP) for now, before in zip(offsets, previous, strict=True)))
+      previous = offsets
+    # after the lane was gone, the next one is drawn where it is
+    self.lane.update(None, 40.0)
+    self.lane.update(shifted, 40.0)
+    self.assertEqual(target, self.lane.offsets[:MAX_POINTS])
+
+  def test_offsets_fit_the_signal(self):
+    self.lane.update(model_msg(left=-100.0, right=-60.0), 40.0)
+    self.assertEqual([2046] * MAX_POINTS, self.lane.offsets[:MAX_POINTS])
+    lane = DashLane()
+    lane.update(model_msg(left=60.0, right=100.0), 40.0)
+    self.assertEqual([-2046] * MAX_POINTS, lane.offsets[:MAX_POINTS])
+
+
+class TestDashObjects(unittest.TestCase):
+  def setUp(self):
+    self.objects = DashObjects()
+    self.now = 100.0
+
+  def _update(self, leads, slot=0, dt=0.02):
+    self.now += dt
+    leads = [Lead(prob >= 0.5, d, y, v, prob) for d, y, v, prob in leads]
+    return self.objects.update(leads + [Lead()] * (3 - len(leads)), slot, self.now)
+
+  def test_leads_from_model(self):
+    self.assertEqual([Lead()] * 3, leads_from_model(None, 20.0))
+    model = model_msg(leads=[(30.0, 0.5, 18.0, 0.9), (40.0, -1.0, 25.0, 0.4)])
+    leads = leads_from_model(model, 20.0)
+    # distance, lateral to the left, speed relative to the car's
+    self.assertEqual([Lead(True, 30.0, -0.5, -2.0, 0.9), Lead(False, 40.0, 1.0, 5.0, 0.4), Lead()], leads)
+
+  def test_lateral_scale_and_rotation(self):
+    self.assertAlmostEqual(0.35 * 29.777 / 6.2926, lateral_scale(2.0), places=3)
+    self.assertEqual(lateral_scale(2.0), lateral_scale(0.0))
+    self.assertEqual(lateral_scale(100.0), lateral_scale(150.0))
+    self.assertGreater(lateral_scale(40.0), lateral_scale(100.0))
+    # a car to the left is drawn turned to the left, a step per 1.5 m, at most 6
+    self.assertEqual([0, 0, -1, -2, -6, -6], [rotation(y) for y in (0.0, 0.7, 0.8, 3.0, 9.0, 30.0)])
+    self.assertEqual([0, 1, 2, 6], [rotation(y) for y in (-0.7, -0.8, -3.0, -30.0)])
+
+  def test_empty_slots(self):
+    for slot in range(10):
+      self.assertIsNone(self._update([], slot))
+    for slot in range(1, 10):
+      self.assertIsNone(self._update([(30.0, 0.0, 0.0, 0.9)], slot))
+
+  def test_lead_in_slot_0(self):
+    lead = self._update([(30.0, 1.0, 0.0, 0.9)])
+    self.assertEqual({"OBJECT_ID": 1, "IS_LEAD_CAR": 1, "CAR_TYPE": CAR_OBJECT, "ROTATION": -1, "LONG_DIST": 30.0,
+                      "LAT_DIST": lateral_scale(30.0) * 1.0}, lead)
+    # the same car keeps its ID
+    for _ in range(200):
+      lead = self._update([(30.0, 1.0, 0.0, 0.9)])
+    self.assertEqual((1, 1), (lead["OBJECT_ID"], lead["IS_LEAD_CAR"]))
+    self.assertAlmostEqual(30.0, lead["LONG_DIST"])
+
+  def test_lead_drawn_through_a_dip_in_confidence(self):
+    self.assertIsNone(self._update([(30.0, 0.0, 0.0, 0.45)]))
+    self.assertIsNotNone(self._update([(30.0, 0.0, 0.0, 0.5)]))
+    self.assertIsNotNone(self._update([(30.0, 0.0, 0.0, 0.35)]))
+    # below that it is carried on at its relative speed for a moment, then gone
+    held = self._update([(30.0, 0.0, -5.0, 0.9)])
+    for _ in range(round(LEAD_HOLD_TIME / 0.02) - 1):
+      held = self._update([(30.0, 0.0, -5.0, 0.1)])
+      self.assertIsNotNone(held)
+    self.assertLess(held["LONG_DIST"], 30.0)
+    self.assertEqual(1, held["OBJECT_ID"])
+    self.assertIsNone(self._update([(30.0, 0.0, -5.0, 0.1)], dt=0.05))
+    # a lead after that is a new car
+    self.assertEqual(1, self._update([(50.0, 0.0, 0.0, 0.9)])["OBJECT_ID"])
+
+  def test_new_id_when_the_lead_changes(self):
+    for _ in range(100):
+      self.assertEqual(1, self._update([(30.0, 0.0, 0.0, 0.9)])["OBJECT_ID"])
+    # another car: the distance jumps
+    new = self._update([(60.0, 0.0, 0.0, 0.9)])
+    self.assertEqual((2, 60.0), (new["OBJECT_ID"], new["LONG_DIST"]))
+    # no more than one new ID per 1.5 s, however the distance jumps
+    self.assertEqual(2, self._update([(20.0, 0.0, 0.0, 0.9)])["OBJECT_ID"])
+    for _ in range(100):
+      self._update([(20.0, 0.0, 0.0, 0.9)])
+    self.assertEqual(3, self._update([(60.0, 0.0, 0.0, 0.9)])["OBJECT_ID"])
+
+  def test_ids_wrap(self):
+    identity = CarIdentity()
+    ids = []
+    for i in range(2 * MAX_OBJECT_ID):
+      ids.append(identity.update(True, 30.0, 0.0, float(i)))
+      identity.update(False, 0.0, 0.0, float(i) + 0.5)
+    self.assertEqual([1] * (2 * MAX_OBJECT_ID), ids)  # a lead that was gone starts at 1 again
+    # at 50 Hz, with another car every 2 s
+    ids = [identity.update(True, 30.0 + 20.0 * ((i // 100) % 2), 0.0, 100.0 + 0.02 * i) for i in range(2 * MAX_OBJECT_ID * 100)]
+    self.assertEqual([*range(1, MAX_OBJECT_ID + 1), *range(1, MAX_OBJECT_ID + 1)], ids[::100])
+    self.assertEqual(2 * MAX_OBJECT_ID - 1, sum(a != b for a, b in zip(ids, ids[1:], strict=False)))
+
+  def test_position_steadied(self):
+    smoother = Smoother()
+    self.assertEqual((30.0, 1.0), smoother.update(30.0, 1.0, 0.0, 1, 0.0))
+    # one bad measurement barely moves it
+    d, y = smoother.update(40.0, 3.0, 0.0, 1, 0.02)
+    self.assertLess(d - 30.0, 0.1)
+    self.assertLess(y - 1.0, 0.1)
+    # real movement isn't delayed: the distance follows the relative speed
+    smoother = Smoother()
+    smoother.update(30.0, 0.0, -10.0, 1, 0.0)
+    for i in range(1, 51):
+      d, _ = smoother.update(30.0 - 10.0 * 0.02 * i, 0.0, -10.0, 1, 0.02 * i)
+    self.assertAlmostEqual(20.0, d, places=6)
+    # another car: no smoothing from the last one's position
+    self.assertEqual((80.0, -2.0), smoother.update(80.0, -2.0, 0.0, 2, 1.02))
+
+  def test_other_cars(self):
+    lead, ahead, beside = (30.0, 0.0, 0.0, 0.9), (60.0, 0.2, 0.0, 0.9), (31.0, 3.5, 0.0, 0.9)
+    # the model's further predictions are drawn where they are another car: far from every car already drawn
+    self.assertEqual(2, self._update([lead, ahead, beside], 1)["OBJECT_ID"])
+    other = self._update([lead, ahead, beside], 2)
+    self.assertEqual((3, 0, CAR_OBJECT), (other["OBJECT_ID"], other["IS_LEAD_CAR"], other["CAR_TYPE"]))
+    self.assertAlmostEqual(31.0, other["LONG_DIST"], places=1)
+    self.assertEqual(1, self._update([lead, ahead, beside], 0)["OBJECT_ID"])
+    # the same car as the lead, or as each other: not drawn twice
+    self.assertIsNone(self._update([lead, (32.0, 0.5, 0.0, 0.9), beside], 1))
+    self.assertIsNone(self._update([lead, ahead, (62.0, 1.0, 0.0, 0.9)], 2))
+    # not confident enough
+    self.assertIsNone(self._update([lead, (60.0, 0.2, 0.0, 0.4), beside], 1))
+    # without a lead the others are still drawn, never as the lead
+    objects = DashObjects()
+    self.assertIsNone(objects.update([Lead(), Lead(True, 60.0, 0.2, 0.0, 0.9), Lead()], 0, 1.0))
+    other = objects.update([Lead(), Lead(True, 60.0, 0.2, 0.0, 0.9), Lead()], 1, 1.02)
+    assert other is not None
+    self.assertEqual((1, 0), (other["OBJECT_ID"], other["IS_LEAD_CAR"]))
+
+  def test_ids_never_shared(self):
+    lead, ahead, beside = (30.0, 0.0, 0.0, 0.9), (60.0, 0.2, 0.0, 0.9), (31.0, 3.5, 0.0, 0.9)
+    for i in range(400):
+      # the lead changes every two seconds, the others stay
+      leads = [(30.0 + 25.0 * ((i // 100) % 2), 0.0, 0.0, 0.9), (90.0, 0.2, 0.0, 0.9), (31.0, 3.5, 0.0, 0.9)] if i >= 100 else [lead, ahead, beside]
+      ids = [obj["OBJECT_ID"] for slot in range(3) if (obj := self._update(leads, slot, dt=0.02 if slot == 0 else 0.0)) is not None]
+      self.assertEqual(len(ids), len(set(ids)), (i, ids))
+      self.assertNotIn(0, ids)
+
+  def test_values_fit_the_signals(self):
+    far = self._update([(500.0, 300.0, 0.0, 0.9)])
+    self.assertEqual((194.0, 204.7), (far["LONG_DIST"], far["LAT_DIST"]))
+    objects = DashObjects()
+    near = objects.update([Lead(True, -5.0, -900.0, 0.0, 0.9), Lead(), Lead()], 0, 1.0)
+    assert near is not None
+    self.assertEqual((0.0, -204.7), (near["LONG_DIST"], near["LAT_DIST"]))
 
 
 class CanfdLongCarTest(HondaCarTest):
@@ -599,18 +834,52 @@ class TestHondaCanfdLongMessages(CanfdLongCarTest):
     for msg in self._decoded(sent, "ACC_CONTROL_ON", self.CAN.pt):
       self.assertEqual(0, msg["CONTROL_ON"])
 
-  def test_no_lane_and_no_cars(self):
+  def test_no_lane_and_no_cars_without_a_model(self):
     sent = self._run(200)
     for msg in self._decoded(sent, "LANE_PATH", self.CAN.pt):
       first = ((msg["MUX"] - 1) % 16) * 4
-      expected = [0 if first + i < NO_LANE_POINTS else NO_POINT for i in range(4)]
+      expected = [0 if first + i < IDLE_POINTS else NO_POINT for i in range(4)]
       self.assertEqual(expected, [msg[f"PATH_OFFSET_{i + 1}"] for i in range(4)])
     for msg in self._decoded(sent, "HUD_OBJECTS", self.CAN.pt):
       self.assertEqual((0, 0, -1, -128), (msg["OBJECT_ID"], msg["IS_LEAD_CAR"], msg["CAR_TYPE"], msg["ROTATION"]))
       self.assertAlmostEqual(196.9, msg["LONG_DIST"], places=1)
       self.assertAlmostEqual(204.7, msg["LAT_DIST"], places=1)
     for msg in self._decoded(sent, "RADAR_LEAD", self.CAN.pt):
-      self.assertEqual((NO_LANE_POINTS, 0, 0), (msg["LANE_PATH_LENGTH"], msg["LEFT_LANE"], msg["RIGHT_LANE"]))
+      self.assertEqual((IDLE_POINTS, 0, 0), (msg["LANE_PATH_LENGTH"], msg["LEFT_LANE"], msg["RIGHT_LANE"]))
+
+  def test_lane_and_cars_from_the_model(self):
+    self.speed = 20.0
+    self.model = model_msg(left=-1.25, right=2.25, leads=[(30.0, -1.0, 20.0, 0.9), (60.0, 0.0, 20.0, 0.9), (30.0, -1.0, 20.0, 0.9)])
+    self._run(100)
+    sent = self._run(200)
+
+    # the 40 points of the lane, 4 per frame
+    points = {}
+    for msg in self._decoded(sent, "LANE_PATH", self.CAN.pt):
+      first = ((msg["MUX"] - 1) % 16) * 4
+      points.update({first + i: msg[f"PATH_OFFSET_{i + 1}"] for i in range(4)})
+    length = MAX_POINTS
+    expected = [float(v) for v in np.round(-GAIN[:length] * 0.5)] + [NO_POINT] * (POINTS - length)
+    self.assertEqual(expected, [points[i] for i in range(POINTS)])
+    for msg in self._decoded(sent, "RADAR_LEAD", self.CAN.pt):
+      self.assertEqual((length, 3, 3), (msg["LANE_PATH_LENGTH"], msg["LEFT_LANE"], msg["RIGHT_LANE"]))
+
+    # the lead in slot 0 and the car beyond it in slot 1; the third prediction is the lead again
+    slots = {}
+    for msg in self._decoded(sent, "HUD_OBJECTS", self.CAN.pt):
+      slots.setdefault((msg["MUX"] - 1) % 16, []).append(msg)
+    self.assertEqual(set(range(10)), set(slots))
+    for msg in slots[0]:
+      self.assertEqual((1, 1, CAR_OBJECT, -1), (msg["OBJECT_ID"], msg["IS_LEAD_CAR"], msg["CAR_TYPE"], msg["ROTATION"]))
+      self.assertAlmostEqual(30.0, msg["LONG_DIST"], delta=0.2)
+      self.assertAlmostEqual(lateral_scale(30.0) * 1.0, msg["LAT_DIST"], delta=0.1)
+    for msg in slots[1]:
+      self.assertEqual((2, 0, CAR_OBJECT, 0), (msg["OBJECT_ID"], msg["IS_LEAD_CAR"], msg["CAR_TYPE"], msg["ROTATION"]))
+      self.assertAlmostEqual(60.0, msg["LONG_DIST"], delta=0.2)
+    for slot in range(2, 10):
+      self.assertEqual({0}, {msg["OBJECT_ID"] for msg in slots[slot]}, slot)
+    self.assertEqual([], self.refused)
+
 
 class TestHondaCanfdLongGasBrake(CanfdLongCarTest):
   def setUp(self):
