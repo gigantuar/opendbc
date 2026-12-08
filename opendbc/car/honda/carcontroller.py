@@ -304,9 +304,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           if not self.CP_SP.enableGasInterceptor:
             self.gas = pcm_accel / self.params.NIDEC_GAS_MAX
 
-    # CAN FD: the radar's lane and cars for the dash, at the radar's timing
+    # CAN FD: the lane and the cars on the dash, at the radar's timing
     if radar_stand_in is not None and CS.radar_watch.path_tick and not CS.radar_watch.radar_transmitting:
-      can_sends.extend(radar_stand_in.dash_messages())
+      can_sends.extend(radar_stand_in.dash_messages(self.model, CS.out.vEgo, now_nanos * 1e-9))
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, self.packer, self.frame,
