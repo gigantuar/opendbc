@@ -9,9 +9,9 @@ from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
-from opendbc.car.honda.canfd_long import ALL_MODULES_ADDR, CAMERA_GONE_FRAMES, CLEAR_FAULT_CODES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
+from opendbc.car.honda.canfd_long import CAMERA_GONE_FRAMES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
                                          GAS_STEP_MAX, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_CONTROL_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, \
-                                         GasBrake, RadarStandIn, Tick, clear_fault_codes
+                                         GasBrake, RadarStandIn, Tick, clear_radar_fault_codes
 from opendbc.car.honda.carstate import STARTUP_FAULT_FRAMES
 from opendbc.car.honda.dash_lane import DISTANCES, GAIN, HALF_LANE, IDLE_POINTS, MAX_POINTS, NO_POINT, POINTS, SLEW_STEP, DashLane
 from opendbc.car.honda.dash_objects import CAR as CAR_OBJECT, LEAD_HOLD_TIME, MAX_OBJECT_ID, CarIdentity, DashObjects, Lead, Smoother, \
@@ -24,6 +24,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 SafetyModel = structs.CarParams.SafetyModel
 
 TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
+CLEAR_FAULT_CODES = b"\x04\x14\xff\xff\xff\x00\x00\x00"  # every group of codes
 RADAR_REPLY_ADDR = 0x18DAF1B0
 MUX_SEQUENCE = [*range(1, 11), *range(17, 27), *range(33, 43), *range(49, 59)]
 
@@ -125,18 +126,16 @@ class TestClearFaultCodes(unittest.TestCase):
         return [[SimpleNamespace(address=RADAR_REPLY_ADDR, dat=reply, src=0)]]
       return [[]]
 
-    clear_fault_codes(can_recv, can_send, 0, 2)
+    clear_radar_fault_codes(can_recv, can_send, 0)
     return sent
 
-  def test_every_module_then_the_radar(self):
+  def test_the_radar_and_no_other_module(self):
     session, clear = EXTENDED_SESSION, CLEAR_FAULT_CODES
     sent = self._run({session: b"\x06\x50\x03\x00\x32\x01\xf4\x00", clear: b"\x01\x54\x00\x00\x00\x00\x00\x00"})
-    self.assertEqual([(ALL_MODULES_ADDR, clear, 0), (ALL_MODULES_ADDR, clear, 2), (RADAR_ADDR, session, 0), (RADAR_ADDR, clear, 0)], sent)
+    self.assertEqual([(RADAR_ADDR, session, 0), (RADAR_ADDR, clear, 0)], sent)
 
   def test_gives_up_without_a_reply(self):
-    sent = self._run({})
-    self.assertEqual([(ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 0), (ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 2)], sent[:2])
-    self.assertEqual([(RADAR_ADDR, EXTENDED_SESSION, 0)] * 10, sent[2:])
+    self.assertEqual([(RADAR_ADDR, EXTENDED_SESSION, 0)] * 10, self._run({}))
 
 
 class TestTick(unittest.TestCase):
@@ -805,9 +804,8 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
   def test_fault_codes_cleared_at_start_up(self):
     sent = []
     self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], lambda msgs: sent.extend(msgs))
-    self.assertEqual([(ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 0), (ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 2)], [tuple(msg) for msg in sent[:2]])
-    # the radar is asked for a session to clear its own, and not to stop transmitting
-    self.assertEqual({(RADAR_ADDR, EXTENDED_SESSION, 0)}, {tuple(msg) for msg in sent[2:]})
+    # the radar is asked for a session to clear its own, and not to stop transmitting; nothing goes to any other module
+    self.assertEqual({(RADAR_ADDR, EXTENDED_SESSION, 0)}, {tuple(msg) for msg in sent})
 
 
 class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):
