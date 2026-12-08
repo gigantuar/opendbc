@@ -569,13 +569,8 @@ class CanfdLongCarTest(HondaCarTest):
     self.buttons = 0
     self.speed = 0.0  # m/s
     self.cruise_fault = 0
-    self.v_cruise = 255.0  # km/h, openpilot's set speed; 255 for none
     self.sent = []     # (frame, address, data, bus) of every frame the car code sent
     self.refused = []  # those the panda refused
-
-  def _car_frames_read(self):
-    # openpilot writes its set speed into the car state before the controls step
-    self.CI.CS.out.vCruise = self.v_cruise
 
   def _set_safety_mode(self, model, param):
     self.assertEqual(0, self.safety.set_safety_hooks(model, param))
@@ -1020,7 +1015,6 @@ class TestHondaCanfdLongGasBrake(CanfdLongCarTest):
     self._engage()
     CC = self._long(0.0, LongCtrlState.off)
     CC.hudControl.setSpeed = 30.0
-    self.v_cruise = 108.0
     sent = self._run(400, CC)
     hud = self._decoded(sent, "RADAR_HUD_CANFD", self.CAN.pt)
     self.assertEqual({1}, {msg["ACC_ON"] for msg in hud})
@@ -1030,10 +1024,17 @@ class TestHondaCanfdLongGasBrake(CanfdLongCarTest):
       self.assertEqual((1, 1, 1), (msg["ACC_ON"], msg["SET_ME_X01"], msg["SET_ME_X01_2"]))
       self.assertNotEqual(255, msg["CRUISE_SPEED"])
     self.assertEqual({5}, {msg["CONTROL_ON"] for msg in self._decoded(sent, "ACC_CONTROL", self.CAN.pt)})
-    # no set speed yet: dashes
-    self.v_cruise = 255.0
-    self.assertEqual({255}, {msg["CRUISE_SPEED"] for msg in self._decoded(self._run(100, CC), "ACC_HUD", self.CAN.pt)})
     self.assertEqual([], self.refused)
+
+  def test_dash_shows_the_set_speed_while_there_is_one(self):
+    # engaged or not; openpilot reports 255 km/h while it has none, and nothing before its first message
+    for enabled in (False, True):
+      CC = structs.CarControl(enabled=enabled)
+      for set_speed, shown in [(0.0, False), (30.0, True), (255.0 / 3.6, False), (float(np.float32(255.0 / 3.6)), False), (40.0, True)]:
+        CC.hudControl.setSpeed = set_speed
+        speeds = {msg["CRUISE_SPEED"] for msg in self._decoded(self._run(50, CC), "ACC_HUD", self.CAN.pt)}
+        self.assertEqual(1, len(speeds))
+        self.assertEqual(shown, speeds != {255}, (enabled, set_speed))
 
 
 class TestHondaCanfdLongEveryCar(CanfdLongCarTest):

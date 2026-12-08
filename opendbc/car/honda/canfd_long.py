@@ -16,6 +16,7 @@ import numpy as np
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, make_tester_present_msg, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.carlog import carlog
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.dash_lane import DashLane
@@ -37,6 +38,14 @@ RADAR_SILENT_FRAMES = 4
 CAMERA_GONE_FRAMES = 5
 # Where the camera was never seen on the car's side, the relay counts as open after this many frames of controls
 RELAY_OPEN_CONTROL_FRAMES = 50
+
+
+V_CRUISE_UNSET = 255  # km/h, what openpilot reports while it has no set speed
+
+
+def has_set_speed(hud_control) -> bool:
+  """The dash shows openpilot's set speed for as long as it has one, engaged or not"""
+  return 0 < hud_control.setSpeed * CV.MS_TO_KPH < V_CRUISE_UNSET - 0.5
 
 
 class Tick:

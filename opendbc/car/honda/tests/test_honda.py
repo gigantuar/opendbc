@@ -44,9 +44,6 @@ class HondaCarTest(unittest.TestCase):
   def _car_frames(self):
     return [self.car_packer.make_can_msg("STEER_STATUS", self.CAN.pt, self.steer_status)]
 
-  def _car_frames_read(self):
-    """What openpilot does between reading the car's frames and the controls step"""
-
   def _decode(self, name, bus, addr, dat, nanos):
     parser = self.sent_parsers.setdefault((name, bus), CANParser(DBC[self.CAR][Bus.pt], [(name, 0)], bus))
     self.assertEqual({addr}, parser.update([(nanos, [CanData(addr, dat, bus)])]))  # parsed: counter and checksum are right
@@ -57,7 +54,6 @@ class HondaCarTest(unittest.TestCase):
     CC_SP = structs.CarControlSP() if CC_SP is None else CC_SP
     nanos = int((self.frame + 1) * DT_CTRL * 1e9)
     self.CI.update([(nanos, [CanData(addr, dat, bus) for addr, dat, bus in self._car_frames()])])
-    self._car_frames_read()
     _, sendcan = self.CI.apply(CC.as_reader(), CC_SP, nanos, self.model)
     self.frame += 1
     return nanos, sendcan
