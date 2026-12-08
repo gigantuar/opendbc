@@ -389,8 +389,14 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
+  // CAN FD: the radar is silenced after this safety mode is set, not before, so the two requests that silence it are
+  // allowed too: the extended session it accepts the request in ("\x02\x10\x03"), and stop transmitting, with no
+  // reply ("\x03\x28\x83\x03"). Nothing that would make it transmit again
   if (msg->addr == 0x18DAB0F1U) {
-    if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
+    const uint64_t request = GET_BYTES_64_LE(msg, 0, 8);
+    const bool tester_present = request == 0x0000000000803E02ULL;
+    const bool silence_radar = (request == 0x0000000000031002ULL) || (request == 0x0000000003832803ULL);
+    if (!tester_present && !(safety_setup.honda_bosch_canfd && silence_radar)) {
       tx = false;
     }
   }
@@ -529,6 +535,32 @@ static safety_config honda_bosch_init(uint16_t param) {
     {0x33D, 0, 8, .check_relay = true},
   };
 
+  // Bosch CAN FD w/ gas and brakes
+  // The radar is silenced and openpilot sends its messages in its place: gas and brake (0x1DF, 0x1EF) and the cruise
+  // display (0x30C) to the car, and the radar's other messages to the car and to the camera (bus 2), which no longer
+  // hears the radar. As on the other Bosch cars, 0x1DF is the one that shows the radar is still transmitting
+  static const CanMsg HONDA_CANFD_LONG_TX_MSGS[] = {
+    {0xE4, 0, 5, .check_relay = true},
+    {0x1DF, 0, 8, .check_relay = true},
+    {0x1EF, 0, 8, .check_relay = false},
+    {0x296, 2, 4, .check_relay = false},
+    {0x30C, 0, 8, .check_relay = false},
+    {0x33D, 0, 8, .check_relay = true},
+    {0x310, 0, 8, .check_relay = false},
+    {0x310, 2, 8, .check_relay = false},
+    {0x6CD5558, 0, 8, .check_relay = false},
+    {0x6CD5558, 2, 8, .check_relay = false},
+    {0x6CD5559, 0, 8, .check_relay = false},
+    {0x6CD5559, 2, 8, .check_relay = false},
+    {0xF31AA52, 0, 8, .check_relay = false},
+    {0xF31AA52, 2, 8, .check_relay = false},
+    {0xF31AA5C, 0, 8, .check_relay = false},
+    {0xF31AA5C, 2, 8, .check_relay = false},
+    {0x1A45AA4E, 0, 8, .check_relay = false},
+    {0x1A45AA4E, 2, 8, .check_relay = false},
+    {0x18DAB0F1, 0, 8, .check_relay = false},
+  };
+
   const uint16_t HONDA_PARAM_ALT_BRAKE = 1;
   const uint16_t HONDA_PARAM_RADARLESS = 8;
   const uint16_t HONDA_PARAM_BOSCH_CANFD = 16;
@@ -587,7 +619,11 @@ static safety_config honda_bosch_init(uint16_t param) {
       SET_TX_MSGS(HONDA_RADARLESS_TX_MSGS, ret);
     }
   } else if (safety_setup.honda_bosch_canfd) {
-    SET_TX_MSGS(HONDA_CANFD_TX_MSGS, ret);
+    if (safety_setup.honda_bosch_long) {
+      SET_TX_MSGS(HONDA_CANFD_LONG_TX_MSGS, ret);
+    } else {
+      SET_TX_MSGS(HONDA_CANFD_TX_MSGS, ret);
+    }
   } else {
     if (safety_setup.honda_bosch_long) {
       SET_TX_MSGS(HONDA_BOSCH_LONG_TX_MSGS, ret);
@@ -623,7 +659,10 @@ static const safety_hooks honda_nidec_hooks = {
 static bool honda_bosch_fwd_hook(int bus_num, int addr) {
   // CAN FD: the car's SCM_BUTTONS are kept from the camera only while openpilot's copies of them are getting through.
   // The camera needs the message, so when the copies stop, the car's own frames are forwarded again within 10 frames.
-  return safety_setup.honda_bosch_canfd && (safety.honda_op_buttons_fresh > 0U) && (bus_num == 0) && (addr == 0x296);
+  const bool stock_buttons = (safety.honda_op_buttons_fresh > 0U) && (addr == 0x296);
+  // CAN FD w/ gas and brakes: the radar's replies to openpilot's diagnostic requests are not for the camera
+  const bool radar_reply = safety_setup.honda_bosch_long && (addr == 0x18DAF1B0);
+  return safety_setup.honda_bosch_canfd && (bus_num == 0) && (stock_buttons || radar_reply);
 }
 
 static const safety_hooks honda_bosch_hooks = {
