@@ -35,6 +35,7 @@ class HondaCarTest(unittest.TestCase):
     self.car_packer = CANPacker(DBC[car][Bus.pt])  # the car's own frames, with their own counters
     self.sent_parsers = {}
     self.frame = 0
+    self.model = None  # openpilot's driving model output, for what the car code draws on the dash from it
     self.steer_status = {"STEER_STATUS": 0, "STEER_CONTROL_ACTIVE": 1}
 
   def _car_frames(self):
@@ -50,7 +51,7 @@ class HondaCarTest(unittest.TestCase):
     CC_SP = structs.CarControlSP() if CC_SP is None else CC_SP
     nanos = int((self.frame + 1) * DT_CTRL * 1e9)
     self.CI.update([(nanos, [CanData(addr, dat, bus) for addr, dat, bus in self._car_frames()])])
-    _, sendcan = self.CI.apply(CC.as_reader(), CC_SP, nanos)
+    _, sendcan = self.CI.apply(CC.as_reader(), CC_SP, nanos, self.model)
     self.frame += 1
     return nanos, sendcan
 
