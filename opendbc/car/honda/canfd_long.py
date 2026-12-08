@@ -234,6 +234,7 @@ GAS_OFFSET = "HondaGasAlphaParams"
 GAS_FACTOR = "HondaGasFactorParams"
 WIND_FACTOR = "HondaWindFactorParams"
 LEARNED_DEFAULTS = {GAS_OFFSET: 0.0, GAS_FACTOR: 1.0, WIND_FACTOR: 1.0}
+LEARNED_LIMITS = {GAS_OFFSET: (0.0, 0.4), GAS_FACTOR: (0.01, 3.0), WIND_FACTOR: (0.1, 3.0)}
 
 
 class GasBrake:
@@ -263,9 +264,11 @@ class GasBrake:
     self.stopping_counter = 0
 
   def set_learned(self, values: dict[str, float]) -> None:
-    for name in LEARNED_DEFAULTS:
-      if values.get(name) is not None:
-        self.learned[name] = float(values[name])
+    # a value handed in is taken over as far as the learning itself could have left it there
+    for name, limits in LEARNED_LIMITS.items():
+      value = values.get(name)
+      if value is not None and math.isfinite(value):
+        self.learned[name] = float(np.clip(value, *limits))
     self.gas_factor_below_max = self.learned[GAS_FACTOR]
     self.wind_factor_below_max = self.wind_factor_before_brake = self.learned[WIND_FACTOR]
 
@@ -318,12 +321,12 @@ class GasBrake:
     """One step of the three learned values, from the difference between the acceleration asked for and the car's"""
     learned = self.learned
     if error != 0.0 and self.gas_force > 0:
-      learned[GAS_FACTOR] = float(np.clip(learned[GAS_FACTOR] + error / GAS_LEARN_SPEED * self.gas_force, 0.01, 3.0))
+      learned[GAS_FACTOR] = float(np.clip(learned[GAS_FACTOR] + error / GAS_LEARN_SPEED * self.gas_force, *LEARNED_LIMITS[GAS_FACTOR]))
     if -0.5 < self.gas_force - learned[GAS_OFFSET] < 0.1 and CS.out.vEgo > 1.0:
-      learned[GAS_OFFSET] = float(np.clip(learned[GAS_OFFSET] + error / GAS_LEARN_SPEED / 10.0, 0.0, 0.4))
+      learned[GAS_OFFSET] = float(np.clip(learned[GAS_OFFSET] + error / GAS_LEARN_SPEED / 10.0, *LEARNED_LIMITS[GAS_OFFSET]))
     if error != 0.0 and not CS.out.brakePressed and CS.out.vEgo > 0.0:
       step = 1 + wind_brake / WIND_LEARN_SPEED
-      learned[WIND_FACTOR] = float(np.clip(learned[WIND_FACTOR] * (step if error > 0 else 1.0 / step), 0.1, 3.0))
+      learned[WIND_FACTOR] = float(np.clip(learned[WIND_FACTOR] * (step if error > 0 else 1.0 / step), *LEARNED_LIMITS[WIND_FACTOR]))
 
     # while braking the air resistance factor may rise but not fall
     if self.gas_force <= 0.0:
