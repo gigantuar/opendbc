@@ -234,14 +234,28 @@ def create_legacy_brake_command(packer, bus):
   return packer.make_can_msg("LEGACY_BRAKE_COMMAND", bus, {})
 
 
-def spam_buttons_command(packer, CAN, button_val, CP):
+def spam_buttons_command(packer, CAN, button_val, CP, ambient_light=None):
   values = {
     'CRUISE_BUTTONS': button_val,
     'CRUISE_SETTING': 0,
   }
+  if ambient_light is not None:
+    # CAN FD: the car's own frames carry this sensor value, so a frame sent among them repeats it
+    values['AMBIENT_LIGHT_MAYBE'] = ambient_light
   # send buttons to camera on radarless (camera does ACC) cars
   bus = CAN.camera if CP.flags & HondaFlags.BOSCH_RADARLESS else CAN.pt
   return packer.make_can_msg("SCM_BUTTONS", bus, values)
+
+
+def create_camera_buttons(packer, CAN, cruise_buttons, cruise_setting, ambient_light, ones_boh):
+  # CAN FD: openpilot's copy of the car's SCM_BUTTONS for the camera. It repeats everything the car sends
+  values = {
+    'CRUISE_BUTTONS': cruise_buttons,
+    'CRUISE_SETTING': cruise_setting,
+    'AMBIENT_LIGHT_MAYBE': ambient_light,
+    'ONES_BOH': ones_boh,
+  }
+  return packer.make_can_msg("SCM_BUTTONS", CAN.camera, values)
 
 
 def honda_checksum(address: int, sig, d: bytearray) -> int:
