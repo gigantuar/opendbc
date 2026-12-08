@@ -682,10 +682,6 @@ class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
       self.assertFalse(self._tx_copy(engaged, buttons=Btn.CANCEL))
       self.assertFalse(self._tx_copy(engaged, setting=1))
     self.assertEqual(0, self._fresh())
-    # openpilot's own cancel goes to the car's side, as on every Bosch
-    self.safety.set_controls_allowed(False)
-    self.assertTrue(self._tx(self._scm_buttons_msg(Btn.CANCEL, bus=0)))
-    self.assertFalse(self._tx(self._scm_buttons_msg(Btn.SET, bus=0)))
 
   def test_buttons_copy_tx(self):
     # an exact copy of what the driver is pressing is allowed; anything else isn't, engaged or not
@@ -891,12 +887,15 @@ class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
     self.assertTrue(self._tx_copy())
 
   def test_buttons_tx_car_side(self):
-    # openpilot's own button presses still go to the car's side (bus 0) under the usual rule: only cancel while not
-    # engaged. They aren't checked against the car's frames, and don't keep the car's frames from the camera
-    self._rx(self._scm_buttons_msg())
-    self.safety.set_controls_allowed(False)
-    self.assertTrue(self._tx(self._scm_buttons_msg(Btn.CANCEL, bus=0)))
-    self.assertFalse(self._tx(self._scm_buttons_msg(Btn.RESUME, bus=0)))
+    # openpilot's own button presses still go to the car's side (bus 0) under the usual rule, as on every Bosch: only
+    # cancel while not engaged. They aren't checked against the car's frames, seen or not, and don't keep the car's
+    # frames from the camera
+    for _ in range(2):
+      self.safety.set_controls_allowed(False)
+      self.assertTrue(self._tx(self._scm_buttons_msg(Btn.CANCEL, bus=0)))
+      self.assertFalse(self._tx(self._scm_buttons_msg(Btn.SET, bus=0)))
+      self.assertFalse(self._tx(self._scm_buttons_msg(Btn.RESUME, bus=0)))
+      self._rx(self._scm_buttons_msg())
     self.safety.set_controls_allowed(True)
     self.assertTrue(self._tx(self._scm_buttons_msg(Btn.RESUME, ambient=0, ones=0, bus=0)))
     self.assertEqual(0, self._fresh())
@@ -912,6 +911,130 @@ class TestHondaBoschCANFDAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschCANFDS
     Covers the Honda Bosch CANFD safety mode with stock longitudinal and an alternate brake message
   """
   SAFETY_PARAM = HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE
+class TestHondaBoschCANFDLongSafety(TestHondaBoschCANFDSafetyBase, TestHondaBoschLongSafety, TestHondaBoschAltBrakeSafetyBase):
+  """
+    Covers the Honda Bosch CANFD safety mode with longitudinal control, as the car that has it uses it: with an
+    alternate brake message
+  """
+  SAFETY_PARAM = HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.ALT_BRAKE
+
+  # the radar's display messages go to the car and to the camera
+  RADAR_DISPLAY_ADDRS = (0x310, 0x6CD5558, 0x6CD5559, 0xF31AA52, 0xF31AA5C, 0x1A45AA4E)
+  RADAR_ADDR = 0x18DAB0F1
+  RADAR_REPLY_ADDR = 0x18DAF1B0
+
+  TX_MSGS = [[0xE4, 0], [0x1DF, 0], [0x1EF, 0], [0x296, 2], [0x30C, 0], [0x33D, 0],
+             *[[addr, bus] for addr in RADAR_DISPLAY_ADDRS for bus in (0, 2)], [RADAR_ADDR, 0]]
+  FWD_BLACKLISTED_ADDRS = {0: [RADAR_REPLY_ADDR], 2: [0xE4, 0x1DF, 0x33D]}
+  # 0x1DF is to test that radar is disabled
+  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1DF, 0x33D)}
+
+  TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
+  EXTENDED_SESSION = b"\x02\x10\x03\x00\x00\x00\x00\x00"
+  STOP_TRANSMITTING = b"\x03\x28\x83\x03\x00\x00\x00\x00"
+
+  def _radar_request(self, dat, bus=0):
+    return self._tx(libsafety_py.make_CANPacket(self.RADAR_ADDR, bus, dat))
+
+  def test_diagnostics(self):
+    # tester present keeps the radar silenced. Here the radar is silenced after the safety mode is set, so the two
+    # requests that silence it are allowed too, engaged or not
+    super().test_diagnostics()
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+        self.assertTrue(self._radar_request(request), request.hex())
+        # on the car's side only, and in a frame of 8 bytes only: nothing shorter, and nothing longer that could
+        # carry more behind the request
+        for bus in (1, 2):
+          self.assertFalse(self._radar_request(request, bus=bus), (request.hex(), bus))
+        for length in (4, 7, 12, 16, 64):
+          self.assertFalse(self._radar_request(request[:length].ljust(length, b"\x00")), (request.hex(), length))
+
+  def test_diagnostics_need_the_longitudinal_flag(self):
+    # with the car's own cruise the radar is left alone: nothing may be sent to it, engaged or not, on any bus
+    for param in (HondaSafetyFlags.BOSCH_CANFD, HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, param)
+      self.safety.init_tests()
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+          for bus in (0, 1, 2):
+            self.assertFalse(self._radar_request(request, bus=bus), (param, request.hex(), bus))
+
+  def test_diagnostics_nothing_else(self):
+    # all 8 bytes count: one bit off any of the three requests and it is refused
+    for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+      for byte in range(8):
+        for bit in range(8):
+          other = bytearray(request)
+          other[byte] ^= 1 << bit
+          self.assertFalse(self._radar_request(bytes(other)), other.hex())
+
+    # in particular: nothing that makes the radar transmit again, no other session, no reset, no clearing of fault
+    # codes, no stop transmitting with a reply, and none of the allowed ones in another length byte
+    for request in (b"\x03\x28\x80\x03", b"\x03\x28\x00\x03", b"\x03\x28\x03\x03", b"\x03\x28\x81\x03", b"\x03\x28\x83\x01",
+                    b"\x02\x10\x01", b"\x02\x10\x02", b"\x02\x10\x83", b"\x02\x11\x01", b"\x04\x14\xFF\xFF\xFF",
+                    b"\x02\x3E\x00", b"\x03\x3E\x80", b"\x03\x10\x03", b"\x02\x28\x83\x03", b""):
+      self.assertFalse(self._radar_request(request.ljust(8, b"\x00")), request.hex())
+
+  def test_diagnostics_other_bosch(self):
+    # on the other Bosch cars the radar is silenced before the safety mode is set: only tester present is allowed
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.BOSCH_LONG)
+    self.safety.init_tests()
+    self.assertTrue(self._radar_request(self.TESTER_PRESENT, bus=1))
+    self.assertFalse(self._radar_request(self.EXTENDED_SESSION, bus=1))
+    self.assertFalse(self._radar_request(self.STOP_TRANSMITTING, bus=1))
+
+  def test_radar_display_msgs(self):
+    # the messages openpilot sends in the silenced radar's place, to the car and to the camera. They are for the dash
+    # and carry no command, so they aren't tied to being engaged
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for addr in self.RADAR_DISPLAY_ADDRS:
+        for bus in (0, 2):
+          self.assertTrue(self._tx(common.make_msg(bus, addr, 8)), (hex(addr), bus))
+        self.assertFalse(self._tx(common.make_msg(1, addr, 8)), hex(addr))
+        self.assertFalse(self._tx(common.make_msg(0, addr, 4)), hex(addr))
+
+  def test_radar_display_msgs_not_checked_for_relay(self):
+    # only the gas and brake command shows that the radar is still transmitting, and none of its messages is kept
+    # from the camera
+    for addr in self.RADAR_DISPLAY_ADDRS + (0x1EF, 0x30C):
+      for bus in (0, 2):
+        self._rx(common.make_msg(bus, addr, 8))
+        self.assertFalse(self.safety.get_relay_malfunction(), (hex(addr), bus))
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, addr), hex(addr))
+
+  def test_radar_reply_fwd(self):
+    # the radar's replies to openpilot's requests stay on the car's side; whatever else is on that address pair doesn't
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, self.RADAR_REPLY_ADDR))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_ADDR))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR - 0x100))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR + 0x100))
+
+    # with stock longitudinal there are no such requests, and the replies are forwarded like anything else
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.BOSCH_CANFD)
+    self.safety.init_tests()
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+
+    # and it is this car's rule only
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG)
+    self.safety.init_tests()
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+
+  def test_buttons_tx_car_side(self):
+    # with openpilot longitudinal there is no cruise of the car's to cancel or resume: no button goes to the car's side
+    for _ in range(2):
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for buttons in (Btn.NONE, Btn.CANCEL, Btn.SET, Btn.RESUME):
+          self.assertFalse(self._tx(self._scm_buttons_msg(buttons, bus=0)), (controls_allowed, buttons))
+      self._rx(self._scm_buttons_msg())
+    self.assertEqual(0, self._fresh())
+
+
 class TestHondaNidecHybridSafety(TestHondaNidecPcmSafety):
   """
     Covers the Honda Nidec safety mode with hybrid brake
