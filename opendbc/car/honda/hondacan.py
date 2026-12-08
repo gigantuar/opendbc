@@ -171,7 +171,8 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
   return packer.make_can_msg("ACC_HUD", bus, acc_hud_values)
 
 
-def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes):
+def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes,
+                    steer_maxed=False, state_change=True, steer_fault=False):
   commands = []
 
   lkas_hud_values = {
@@ -191,6 +192,15 @@ def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available
     # TODO: needed for Bosch CAN FD?
     if CP.flags & HondaFlags.BOSCH_RADARLESS:
       lkas_hud_values['LKAS_PROBLEM'] = lkas_hud['LKAS_PROBLEM']
+
+  if CP.flags & HondaFlags.BOSCH_CANFD:
+    # The dash shows lane keeping as switched on (dashed) and as steering (solid) separately, so the driver can see when
+    # it is on but not steering, which includes a steering command at its limit. Each change is announced by a pulse of
+    # LKAS_STATE_CHANGE instead of holding it high.
+    lkas_hud_values['SOLID_LANES'] = lat_active and not steer_maxed
+    lkas_hud_values['DASHED_LANES'] = dashed_lanes
+    lkas_hud_values['LKAS_STATE_CHANGE'] = state_change
+    lkas_hud_values['LKAS_PROBLEM'] = steer_fault
 
   if not (CP.flags & HondaFlags.BOSCH_EXT_HUD):
     lkas_hud_values['RDM_OFF'] = 1
