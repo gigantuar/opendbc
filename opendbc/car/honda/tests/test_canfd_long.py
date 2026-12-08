@@ -84,10 +84,10 @@ class TestHondaCanfdLongParams(unittest.TestCase):
       self.assertEqual(HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE, CP.safetyConfigs[-1].safetyParam, car)
 
   def test_gas_command_range(self):
-    # one car's is wider, and it is set for that car alone
+    # the Pilots' is wider, and it is set for those cars alone
     for car in HONDA_BOSCH_CANFD:
       params = CarControllerParams(self._params(car, True))
-      if car == CAR.HONDA_PILOT_4G:
+      if car in (CAR.HONDA_PILOT_4G, CAR.HONDA_PILOT_4G_MMR):
         self.assertEqual([0, 2000], params.BOSCH_GAS_LOOKUP_V)
       else:
         self.assertIs(CarControllerParams.BOSCH_GAS_LOOKUP_V, params.BOSCH_GAS_LOOKUP_V, car)
@@ -981,7 +981,8 @@ class TestHondaCanfdLongGasBrake(CanfdLongCarTest):
   def test_gas(self):
     self._engage()
     acc, _ = self._acc(100, self._long(1.0, LongCtrlState.off))
-    self.assertEqual([float(min(GAS_STEP_MAX * (i + 1), 800)) for i in range(50)], [msg["GAS_COMMAND"] for msg in acc])
+    # 1 m/s^2 is half of this car's table, which ends at 2000
+    self.assertEqual([float(min(GAS_STEP_MAX * (i + 1), 1000)) for i in range(50)], [msg["GAS_COMMAND"] for msg in acc])
     for msg in acc:
       self.assertEqual((5, 1.0, 0, 0, 1), (msg["CONTROL_ON"], msg["ACCEL_COMMAND"], msg["BRAKE_REQUEST"], msg["STANDSTILL"], msg["STANDSTILL_RELEASE"]))
     self.assertEqual([], self.refused)
