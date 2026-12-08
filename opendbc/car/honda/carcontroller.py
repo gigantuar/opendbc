@@ -4,7 +4,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.camera_buttons import CameraButtons
-from opendbc.car.honda.canfd_long import GAS_FACTOR, GAS_OFFSET, WIND_FACTOR, RadarStandIn
+from opendbc.car.honda.canfd_long import GAS_FACTOR, GAS_OFFSET, WIND_FACTOR, RadarStandIn, has_set_speed
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 
@@ -144,7 +144,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       CS.long_active = bool(CC.longActive)
       CS.plan_accel = float(actuators.accel)
       # the set speed shows for as long as openpilot has one
-      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if 0 < CS.out.vCruise < 255 else 255
+      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if has_set_speed(hud_control) else 255
       radar_stand_in.gas_brake.update(CC, CS, self.frame)
 
     if CC.longActive:
