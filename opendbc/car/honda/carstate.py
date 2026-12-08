@@ -24,6 +24,9 @@ SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, Cr
 # the camera, so the copy stops instead of repeating an old frame.
 SCM_BUTTONS_FRESH_FRAMES = round(0.2 / DT_CTRL)
 
+# CAN FD with openpilot longitudinal: a cruise fault reported in the first seconds is one left over from before the start
+STARTUP_FAULT_FRAMES = round(10 / DT_CTRL)
+
 
 class CarState(CarStateBase, CarStateExt):
   def __init__(self, CP, CP_SP):
@@ -62,6 +65,8 @@ class CarState(CarStateBase, CarStateExt):
     self.long_active = False  # these two are set by the controller
     self.plan_accel = 0.0
     self.v_ego_held = 0.0
+    self.startup_fault_frames = STARTUP_FAULT_FRAMES
+    self.startup_fault_over = False
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -240,6 +245,18 @@ class CarState(CarStateBase, CarStateExt):
     ret.deprecated.brake = cp.vl["VSA_STATUS"]["USER_BRAKE"]
     ret.cruiseState.enabled = cp.vl["POWERTRAIN_DATA"]["ACC_STATUS"] != 0
     ret.cruiseState.available = bool(cp.vl[self.car_state_scm_msg]["MAIN_ON"])
+
+    if self.radar_watch is not None:
+      # The brake module can start a drive with a cruise fault from the last one, which it drops by itself. openpilot
+      # answers a fault with "restart the car", so until the first moment without one after the start-up time, a fault
+      # shows as cruise not available instead
+      if ret.accFaulted:
+        if not self.startup_fault_over:
+          ret.accFaulted = False
+          ret.cruiseState.available = False
+      elif self.startup_fault_frames == 0:
+        self.startup_fault_over = True
+      self.startup_fault_frames = max(self.startup_fault_frames - 1, 0)
 
     # Gets rid of Pedal Grinding noise when brake is pressed at slow speeds for some models
     if self.CP.carFingerprint in (CAR.HONDA_PILOT, CAR.HONDA_RIDGELINE):
