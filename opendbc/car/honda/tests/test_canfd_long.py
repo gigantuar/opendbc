@@ -1077,8 +1077,8 @@ class TestHondaCanfdLongCarState(CanfdLongCarTest):
     self.assertTrue(out.cruiseState.available)
 
   def test_cruise_fault_left_over_at_start_up(self):
-    # the brake module can start a drive with a fault from the last one and drop it by itself: until then cruise
-    # shows as not available, and no fault is reported
+    # the brake module can start a drive with a fault from the last one and drop it by itself: during the start-up
+    # time cruise shows as not available, and no fault is reported
     self.cruise_fault = 1
     out = self._state(300, None)
     self.assertEqual((False, False), (out.accFaulted, out.cruiseState.available))
@@ -1089,11 +1089,21 @@ class TestHondaCanfdLongCarState(CanfdLongCarTest):
     self.cruise_fault = 1
     out = self._state(100, None)
     self.assertEqual((False, False), (out.accFaulted, out.cruiseState.available))
-    # after it, and after the first moment without one, a fault is a fault
+    # after it a fault is a fault
     self.cruise_fault = 0
     self._state(STARTUP_FAULT_FRAMES, None)
     self.cruise_fault = 1
     out = self._state(2, None)
+    self.assertEqual((True, True), (out.accFaulted, out.cruiseState.available))
+
+  def test_cruise_fault_that_stays_is_reported(self):
+    # a fault that is there from the start and doesn't go away is hidden for the start-up time and no longer
+    self.cruise_fault = 1
+    out = self._state(STARTUP_FAULT_FRAMES, None)
+    self.assertEqual((False, False), (out.accFaulted, out.cruiseState.available))
+    out = self._state(1, None)
+    self.assertEqual((True, True), (out.accFaulted, out.cruiseState.available))
+    out = self._state(500, None)
     self.assertEqual((True, True), (out.accFaulted, out.cruiseState.available))
 
 

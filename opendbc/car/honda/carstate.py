@@ -66,7 +66,6 @@ class CarState(CarStateBase, CarStateExt):
     self.plan_accel = 0.0
     self.v_ego_held = 0.0
     self.startup_fault_frames = STARTUP_FAULT_FRAMES
-    self.startup_fault_over = False
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -246,17 +245,14 @@ class CarState(CarStateBase, CarStateExt):
     ret.cruiseState.enabled = cp.vl["POWERTRAIN_DATA"]["ACC_STATUS"] != 0
     ret.cruiseState.available = bool(cp.vl[self.car_state_scm_msg]["MAIN_ON"])
 
-    if self.radar_watch is not None:
+    if self.radar_watch is not None and self.startup_fault_frames > 0:
       # The brake module can start a drive with a cruise fault from the last one, which it drops by itself. openpilot
-      # answers a fault with "restart the car", so until the first moment without one after the start-up time, a fault
-      # shows as cruise not available instead
+      # answers a fault with "restart the car", so during the start-up time a fault shows as cruise not available
+      # instead. One that is still there afterwards is a fault
+      self.startup_fault_frames -= 1
       if ret.accFaulted:
-        if not self.startup_fault_over:
-          ret.accFaulted = False
-          ret.cruiseState.available = False
-      elif self.startup_fault_frames == 0:
-        self.startup_fault_over = True
-      self.startup_fault_frames = max(self.startup_fault_frames - 1, 0)
+        ret.accFaulted = False
+        ret.cruiseState.available = False
 
     # Gets rid of Pedal Grinding noise when brake is pressed at slow speeds for some models
     if self.CP.carFingerprint in (CAR.HONDA_PILOT, CAR.HONDA_RIDGELINE):
