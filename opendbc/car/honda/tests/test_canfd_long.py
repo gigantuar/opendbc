@@ -8,9 +8,9 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
-from opendbc.car.honda.canfd_long import CAMERA_GONE_FRAMES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, GAS_STEP_MAX, NO_LANE_POINTS, NO_POINT, \
-                                         RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, GasBrake, RadarStandIn, \
-                                         Tick
+from opendbc.car.honda.canfd_long import ALL_MODULES_ADDR, CAMERA_GONE_FRAMES, CLEAR_FAULT_CODES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
+                                         GAS_STEP_MAX, NO_LANE_POINTS, NO_POINT, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_FRAMES, \
+                                         STOP_TRANSMITTING, WIND_FACTOR, GasBrake, RadarStandIn, Tick, clear_fault_codes
 from opendbc.car.honda.tests.test_honda import HondaCarTest
 from opendbc.car.honda.values import CAR, DBC, HONDA_BOSCH_CANFD, CarControllerParams, HondaSafetyFlags
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -19,6 +19,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 SafetyModel = structs.CarParams.SafetyModel
 
 TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
+RADAR_REPLY_ADDR = 0x18DAF1B0
 MUX_SEQUENCE = [*range(1, 11), *range(17, 27), *range(33, 43), *range(49, 59)]
 
 # the messages openpilot sends in the radar's place, with the buses each goes to and how often
@@ -91,6 +92,34 @@ class TestHondaCanfdLongParams(unittest.TestCase):
       # what is handed out is a copy
       CI.get_learned_values()[GAS_FACTOR] = 9.0
       self.assertEqual(1.5, CI.get_learned_values()[GAS_FACTOR])
+
+
+class TestClearFaultCodes(unittest.TestCase):
+  def _run(self, replies):
+    sent = []
+
+    def can_send(msgs):
+      sent.extend((addr, bytes(dat), bus) for addr, dat, bus in msgs)
+
+    def can_recv(wait_for_one=False):
+      # the radar's reply to the last request, once
+      if sent and sent[-1][0] == RADAR_ADDR and sent[-1][1] in replies:
+        reply = replies.pop(sent[-1][1])
+        return [[SimpleNamespace(address=RADAR_REPLY_ADDR, dat=reply, src=0)]]
+      return [[]]
+
+    clear_fault_codes(can_recv, can_send, 0, 2)
+    return sent
+
+  def test_every_module_then_the_radar(self):
+    session, clear = EXTENDED_SESSION, CLEAR_FAULT_CODES
+    sent = self._run({session: b"\x06\x50\x03\x00\x32\x01\xf4\x00", clear: b"\x01\x54\x00\x00\x00\x00\x00\x00"})
+    self.assertEqual([(ALL_MODULES_ADDR, clear, 0), (ALL_MODULES_ADDR, clear, 2), (RADAR_ADDR, session, 0), (RADAR_ADDR, clear, 0)], sent)
+
+  def test_gives_up_without_a_reply(self):
+    sent = self._run({})
+    self.assertEqual([(ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 0), (ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 2)], sent[:2])
+    self.assertEqual([(RADAR_ADDR, EXTENDED_SESSION, 0)] * 10, sent[2:])
 
 
 class TestTick(unittest.TestCase):
@@ -487,11 +516,12 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
     self.assertTrue(self.radar_transmitting)
     self.assertEqual(sent, self.refused)
 
-  def test_nothing_sent_at_start_up(self):
-    # the radar is not silenced before the panda is in the car's safety mode
+  def test_fault_codes_cleared_at_start_up(self):
     sent = []
-    self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], sent.extend)
-    self.assertEqual([], sent)
+    self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], lambda msgs: sent.extend(msgs))
+    self.assertEqual([(ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 0), (ALL_MODULES_ADDR, CLEAR_FAULT_CODES, 2)], [tuple(msg) for msg in sent[:2]])
+    # the radar is asked for a session to clear its own, and not to stop transmitting
+    self.assertEqual({(RADAR_ADDR, EXTENDED_SESSION, 0)}, {tuple(msg) for msg in sent[2:]})
 
 
 class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):

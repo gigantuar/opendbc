@@ -3,7 +3,7 @@ import numpy as np
 from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.honda.canfd_long import GasBrake
+from opendbc.car.honda.canfd_long import GasBrake, clear_fault_codes
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
 from opendbc.car.honda.carcontroller import CarController
@@ -296,6 +296,7 @@ class CarInterface(CarInterfaceBase):
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
       if CP.flags & HondaFlags.BOSCH_CANFD and communication_control is None:
         # The radar is not silenced here but from the controller, once the panda lets openpilot's commands through
+        clear_fault_codes(can_recv, can_send, CanBus(CP).pt, CanBus(CP).camera)
         return
 
       # 0x80 silences response
