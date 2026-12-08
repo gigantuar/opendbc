@@ -140,6 +140,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
     radar_stand_in = self.radar_stand_in
     if radar_stand_in is not None:
+      # the car state holds the speed through a stop with these
+      CS.long_active = bool(CC.longActive)
+      CS.plan_accel = float(actuators.accel)
       # the set speed shows for as long as openpilot has one
       hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if 0 < CS.out.vCruise < 255 else 255
       radar_stand_in.gas_brake.update(CC, CS, self.frame)
