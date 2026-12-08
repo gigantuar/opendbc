@@ -14,6 +14,9 @@ from opendbc.sunnypilot.car.honda.eps_mod import EpsModCarController
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
+# CAN FD dash: a change of what it shows for steering is announced for this many LKAS_HUD messages (3 s at 10 Hz)
+HUD_STATE_CHANGE_FRAMES = 30
+
 
 def compute_gb_honda_bosch(accel, speed):
   # TODO returns 0s, is unused
@@ -117,6 +120,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.gas = 0.0
     self.brake = 0.0
     self.last_torque = 0.0
+
+    # CAN FD dash: what it last showed for steering, and how many more LKAS_HUD messages announce a change
+    self.hud_steering_shown: bool | None = None
+    self.hud_state_change_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
@@ -239,8 +246,20 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                                  hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
 
       steering_available = CS.out.cruiseState.available and CS.out.vEgo > max(self.params.STEER_GLOBAL_MIN_SPEED, self.CP.minSteerSpeed)
+      dashed_lanes = self.dashed_lanes
+      steer_maxed = False
+      if self.CP.flags & HondaFlags.BOSCH_CANFD:
+        # dashed while lane keeping is switched on, solid only while a steering command below the limit is being sent
+        dashed_lanes = CC_SP.mads.enabled if CC_SP.mads.available else hud_control.lanesVisible
+        steer_maxed = abs(apply_torque) >= self.params.STEER_MAX
+        steering_shown = CC.latActive and not steer_maxed
+        if steering_shown != self.hud_steering_shown:
+          self.hud_steering_shown = steering_shown
+          self.hud_state_change_frames = HUD_STATE_CHANGE_FRAMES
       can_sends.extend(hondacan.create_lkas_hud(self.packer, self.CAN.lkas, self.CP, hud_control, CC.latActive,
-                                                steering_available, alert_steer_required, CS.lkas_hud, self.dashed_lanes))
+                                                steering_available, alert_steer_required, CS.lkas_hud, dashed_lanes,
+                                                steer_maxed, self.hud_state_change_frames > 0, CS.out.steerFaultPermanent))
+      self.hud_state_change_frames = max(0, self.hud_state_change_frames - 1)
 
       if self.CP.openpilotLongitudinalControl:
         # TODO: combining with create_acc_hud block above will change message order and will need replay logs regenerated
