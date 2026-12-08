@@ -35,9 +35,10 @@ CLEAR_FAULT_CODES = b'\x04\x14\xff\xff\xff\x00\x00\x00'
 # The radar sends ACC_CONTROL every 2 control frames. After this many frames without one it has stopped transmitting
 RADAR_SILENT_FRAMES = 4
 # The camera's steering command is seen on the car's side for as long as the comma's relay is closed. This many frames
-# without one and the relay is open. After RELAY_OPEN_FRAMES of the car state it counts as open in any case
+# without one and the relay is open
 CAMERA_GONE_FRAMES = 5
-RELAY_OPEN_FRAMES = 500
+# Where the camera was never seen on the car's side, the relay counts as open after this many frames of controls
+RELAY_OPEN_CONTROL_FRAMES = 50
 
 
 class Tick:
@@ -75,11 +76,10 @@ class RadarWatch:
     self._path = Tick(1)
 
     self.radar_transmitting = False
+    self.camera_seen = False
     self.relay_open = False
-    self._frames = 0
     self._frames_without_radar = 0
     self._frames_without_camera = 0
-    self._camera_seen = False
 
   @staticmethod
   def messages() -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
@@ -98,16 +98,17 @@ class RadarWatch:
 
     # Until it has been quiet for a few frames the radar counts as transmitting, so that openpilot's messages never
     # overlap the radar's own
-    self._frames += 1
     radar_arrived = len(cp.vl_all["ACC_CONTROL"]["COUNTER"]) > 0
     self._frames_without_radar = 0 if radar_arrived else self._frames_without_radar + 1
     self.radar_transmitting = self._frames_without_radar < RADAR_SILENT_FRAMES
 
-    # openpilot's own steering commands are not received back, so one seen here is the camera's
+    # openpilot's own steering commands are not received back, so one seen here is the camera's. The relay opens when
+    # the panda is given the car's safety mode, which is some time after controls start: only the camera's frames
+    # going away shows that it has
     camera_arrived = len(cp.vl_all["STEERING_CONTROL"]["COUNTER"]) > 0
-    self._camera_seen = self._camera_seen or camera_arrived
+    self.camera_seen = self.camera_seen or camera_arrived
     self._frames_without_camera = 0 if camera_arrived else self._frames_without_camera + 1
-    self.relay_open = (self._camera_seen and self._frames_without_camera >= CAMERA_GONE_FRAMES) or self._frames >= RELAY_OPEN_FRAMES
+    self.relay_open = self.camera_seen and self._frames_without_camera >= CAMERA_GONE_FRAMES
 
 
 def clear_fault_codes(can_recv, can_send, pt_bus: int, camera_bus: int) -> None:
@@ -166,7 +167,8 @@ class RadarStandIn:
   def radar_requests(self, frame: int, watch: RadarWatch) -> list[CanData]:
     if watch.radar_transmitting:
       can_sends = []
-      if watch.relay_open:
+      # a camera that was never seen on the car's side can't show the relay opening, as after a restart on the road
+      if watch.relay_open or (not watch.camera_seen and frame >= RELAY_OPEN_CONTROL_FRAMES):
         # the session the request is only accepted in, then the request, again every half second until it is quiet
         if self.silence_frame % self.SILENCE_RETRY_FRAMES == 0:
           can_sends.append(CanData(RADAR_ADDR, EXTENDED_SESSION, self.CAN.pt))
