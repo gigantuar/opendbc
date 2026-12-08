@@ -332,6 +332,15 @@ typedef struct {
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;
+  // CAN FD: openpilot sends the camera its own copy of the car's SCM_BUTTONS (see honda.h)
+  uint8_t honda_op_buttons_fresh;       // counts down on each SCM_BUTTONS from the car, topped up by each copy sent
+  // the car's last two SCM_BUTTONS (signal bits of bytes 0-3, byte 0 highest), whether each has been seen, and when
+  // the latest arrived
+  uint32_t honda_stock_buttons;
+  uint32_t honda_stock_buttons_prev;
+  uint32_t honda_stock_buttons_ts;
+  bool honda_stock_buttons_valid;
+  bool honda_stock_buttons_prev_valid;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
   bool hyundai_main_button_prev;
