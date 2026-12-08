@@ -5,3 +5,87 @@ CM_ "IMPORT _lkas_hud_8byte.dbc";
 CM_ "IMPORT _bosch_standstill.dbc";
 CM_ "IMPORT _steering_sensors_a.dbc";
 CM_ "IMPORT _gearbox_common.dbc";
+
+BO_ 929 RADAR_REFERENCE: 8 XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" EON
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" EON
+
+BO_ 784 RADAR_HUD_CANFD: 8 XXX
+ SG_ SET_ME_X01 : 11|1@0+ (1,0) [0|1] "" XXX
+ SG_ SET_ME_X01_2 : 48|1@0+ (1,0) [0|1] "" XXX
+ SG_ CMBS_ENABLED_MAYBE : 53|1@0+ (1,0) [0|1] "" XXX
+ SG_ ACC_ON : 55|1@0+ (1,0) [0|1] "" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" EON
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" EON
+
+BO_ 114120024 LANE_PATH: 8 XXX
+ SG_ MUX M : 7|6@0+ (1,0) [0|63] "" XXX
+ SG_ PATH_OFFSET_1 m1 : 15|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ PATH_OFFSET_2 m1 : 19|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ PATH_OFFSET_3 m1 : 39|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ PATH_OFFSET_4 m1 : 43|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 114120025 HUD_OBJECTS: 8 XXX
+ SG_ MUX M : 7|6@0+ (1,0) [0|63] "" XXX
+ SG_ OBJECT_ID m1 : 15|5@0+ (1,0) [0|31] "" XXX
+ SG_ IS_LEAD_CAR m1 : 17|1@0+ (1,0) [0|1] "" XXX
+ SG_ CAR_TYPE m1 : 23|4@0- (1,0) [-8|7] "" XXX
+ SG_ ROTATION m1 : 31|8@0- (1,0) [-128|127] "" XXX
+ SG_ LONG_DIST m1 : 39|10@0+ (0.209,-16.9) [-16.9|196.9] "m" XXX
+ SG_ LAT_DIST m1 : 43|12@0- (0.1,0) [-204.8|204.7] "m" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 254913106 RADAR_LEAD2: 8 XXX
+ SG_ SET_ME_X88 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ SET_ME_X78 : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ LEAD_DISTANCE_MAYBE : 23|11@0+ (1,0) [0|2047] "" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 254913116 RADAR_LEAD: 8 XXX
+ SG_ SET_ME_X01 : 5|1@0+ (1,0) [0|1] "" XXX
+ SG_ CNTR_REF : 7|2@0+ (1,0) [0|3] "" XXX
+ SG_ TARGET_SPEED_MAYBE : 15|8@0+ (1,0) [0|255] "" XXX
+ SG_ LEFT_LANE : 23|2@0+ (1,0) [0|3] "" XXX
+ SG_ RIGHT_LANE : 21|2@0+ (1,0) [0|3] "" XXX
+ SG_ LANE_PATH_LENGTH : 31|6@0+ (1,0) [0|63] "" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 440773198 BOSCH_SUPPLEMENTAL_CANFD: 8 XXX
+ SG_ SET_ME_X01 : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ SET_ME_X41 : 23|8@0+ (1,0) [0|255] "" XXX
+ SG_ CHECKSUM : 59|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 61|2@0+ (1,0) [0|3] "" XXX
+
+BO_ 1808 RADAR_TIMING_1HZ: 32 XXX
+ SG_ UNDECODED : 11|1@0+ (1,0) [0|1] "" XXX
+
+BO_ 1840 RADAR_TIMING_10HZ: 6 XXX
+ SG_ UNDECODED : 11|1@0+ (1,0) [0|1] "" XXX
+
+BO_ 1872 RADAR_TIMING_50HZ: 16 XXX
+ SG_ UNDECODED : 11|1@0+ (1,0) [0|1] "" XXX
+
+CM_ BO_ 929 "Sent every 200 ms on the powertrain bus, also while the radar is silenced. RADAR_LEAD repeats its counter";
+CM_ BO_ 784 "The radar's ACC state for the dash, every 100 ms";
+CM_ BO_ 114120024 "The lane ahead as the dash draws it: 40 lateral offsets from the car's center line, near to far, 4 per frame";
+CM_ BO_ 114120025 "The cars the dash draws: 10 slots, one per frame, slot 0 for the lead car";
+CM_ BO_ 1808 "On the radar's own bus, also while the radar is silenced. Content undecoded, used for its timing only";
+CM_ BO_ 1840 "On the radar's own bus, also while the radar is silenced. Content undecoded, used for its timing only";
+CM_ BO_ 1872 "On the radar's own bus, also while the radar is silenced. Content undecoded, used for its timing only";
+CM_ SG_ 784 CMBS_ENABLED_MAYBE "The radar raises this for a few seconds after ACC engages or resumes";
+CM_ SG_ 114120024 MUX "1-10, 17-26, 33-42 and 49-58: the same 10 groups of 4 offsets, sent four times over";
+CM_ SG_ 114120024 PATH_OFFSET_1 "2047 = no point. The valid points come first and the first 2047 ends the lane";
+CM_ SG_ 114120025 MUX "The same sequence as LANE_PATH, in step with it";
+CM_ SG_ 114120025 CAR_TYPE "7 = car, -7 = truck, -1 = empty slot";
+CM_ SG_ 114120025 ROTATION "0 = straight, negative = turned left, -128 = empty slot";
+CM_ SG_ 114120025 LONG_DIST "196.9 = empty slot";
+CM_ SG_ 254913116 CNTR_REF "The counter of the last RADAR_REFERENCE";
+CM_ SG_ 254913116 TARGET_SPEED_MAYBE "140 in every frame of the radar's";
+CM_ SG_ 254913116 LANE_PATH_LENGTH "Number of valid LANE_PATH points, 6 when no lane is drawn. The dash draws nothing if it disagrees with the path";
+CM_ SG_ 254913116 LEFT_LANE "3 = left lane line seen, 0 = none. The dash draws no lane while both sides are 0";
+CM_ SG_ 254913116 RIGHT_LANE "3 = right lane line seen, 0 = none";
