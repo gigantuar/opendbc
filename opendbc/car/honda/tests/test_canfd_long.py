@@ -720,6 +720,36 @@ class TestHondaCanfdLongCarState(CanfdLongCarTest):
     self._run(frames, CC)
     return self.CI.CS.out
 
+  def test_speed_held_through_the_end_of_a_stop(self):
+    # the car's speed signal snaps to zero shortly before the car has stopped. While openpilot is braking, the speed
+    # carries on from the last one at the planned deceleration
+    self._start()
+    braking = self._long(-0.5)
+    self.speed = 0.3
+    self.assertFalse(self._state(50, braking).standstill)
+    self.speed = 0.0
+    out = self._state(1, braking)
+    self.assertFalse(out.standstill)
+    self.assertAlmostEqual(0.3, out.vEgo, delta=0.03)
+    self.assertEqual(0.0, out.vEgoRaw)  # the signal as it is
+    out = self._state(57, braking)
+    self.assertFalse(out.standstill)
+    self.assertLess(out.vEgo, 0.1)
+    self.assertTrue(self._state(3, braking).standstill)  # 0.3 m/s at 0.5 m/s^2: stopped after 0.6 s
+    out = self._state(100, braking)
+    self.assertTrue(out.standstill)
+    self.assertAlmostEqual(0.0, out.vEgo, delta=0.01)
+
+  def test_speed_not_held_otherwise(self):
+    self._start()
+    for CC in (None, self._long(0.5)):  # not controlling the speed, or accelerating
+      self.speed = 0.3
+      self.assertFalse(self._state(50, CC).standstill)
+      self.speed = 0.0
+      out = self._state(1, CC)
+      self.assertTrue(out.standstill)
+      self.assertEqual(0.0, out.vEgoRaw)
+
   def test_cruise_fault(self):
     self._start()
     self.assertFalse(self._state(100, None).accFaulted)

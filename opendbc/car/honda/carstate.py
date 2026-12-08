@@ -59,6 +59,9 @@ class CarState(CarStateBase, CarStateExt):
 
     # CAN FD with openpilot longitudinal
     self.radar_watch = RadarWatch() if CP.flags & HondaFlags.BOSCH_CANFD and CP.openpilotLongitudinalControl else None
+    self.long_active = False  # these two are set by the controller
+    self.plan_accel = 0.0
+    self.v_ego_held = 0.0
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -107,8 +110,18 @@ class CarState(CarStateBase, CarStateExt):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    if self.radar_watch is None:
+      ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+      ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    else:
+      # The car's speed signal snaps to zero shortly before the car has stopped. While openpilot is slowing the car,
+      # the speed carries on from the last one at the planned acceleration instead, so the stop is controlled to its end
+      if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+        self.v_ego_held = max(self.v_ego_held + self.plan_accel * DT_CTRL, 0.0)
+      else:
+        self.v_ego_held = ret.vEgoRaw
+      ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_held)
+      ret.standstill = self.v_ego_held < 1e-5
 
     # doorOpen is true if we can find any door open, but signal locations vary, and we may only see the driver's door
     # TODO: Test the eight Nidec cars without SCM signals for driver's door state, may be able to consolidate further
