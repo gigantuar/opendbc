@@ -272,5 +272,7 @@ def honda_checksum(address: int, sig, d: bytearray) -> int:
     s += (x & 0xF) + (x >> 4)
   s = 8 - s
   if extended:
-    s += 3
+    # Every 29-bit address of the 2026 Pilot, all above 0x6000000, checks out with 10. The 3 comes from the two
+    # addresses known before, 0x33DA and 0x33DB. Where between them the rule changes isn't known
+    s += 10 if address > 0x100000 else 3
   return s & 0xF
