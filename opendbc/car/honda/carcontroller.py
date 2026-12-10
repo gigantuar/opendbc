@@ -3,6 +3,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.camera_buttons import CameraButtons
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 
@@ -13,6 +14,9 @@ from opendbc.sunnypilot.car.honda.eps_mod import EpsModCarController
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+
+# CAN FD dash: a change of what it shows for steering is announced for this many LKAS_HUD messages (3 s at 10 Hz)
+HUD_STATE_CHANGE_FRAMES = 30
 
 
 def compute_gb_honda_bosch(accel, speed):
@@ -104,6 +108,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
+    self.camera_buttons = CameraButtons(dbc_names[Bus.pt], self.CAN) if CP.flags & HondaFlags.BOSCH_CANFD else None
 
     self.braking = False
     self.brake_steady = 0.
@@ -117,6 +122,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.gas = 0.0
     self.brake = 0.0
     self.last_torque = 0.0
+
+    # CAN FD dash: what it last showed for steering, and how many more LKAS_HUD messages announce a change
+    self.hud_steering_shown: bool | None = None
+    self.hud_state_change_frames = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
@@ -135,7 +144,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # *** rate limit steer ***
     limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
                                 self.params.STEER_DELTA_UP * DT_CTRL)
-    self.last_torque = limited_torque
+    # While the power steering isn't acting on commands, none of the command has reached the wheel:
+    # the next one starts from zero, so the torque ramps in when the power steering takes over again
+    self.last_torque = limited_torque if CS.steer_control_active else 0.0
 
     # *** apply brake hysteresis ***
     pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady)
@@ -198,9 +209,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append(hondacan.create_bosch_supplemental_1(self.packer, self.CAN))
       # If using stock ACC, spam cancel command to kill gas when OP disengages.
       if pcm_cancel_cmd:
-        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, self.CP))
+        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.CANCEL, self.CP, CS.scm_ambient_light))
       elif CC.cruiseControl.resume:
-        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.RES_ACCEL, self.CP))
+        can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CruiseButtons.RES_ACCEL, self.CP, CS.scm_ambient_light))
 
     else:
       # Send gas and brake commands.
@@ -237,8 +248,20 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                                  hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
 
       steering_available = CS.out.cruiseState.available and CS.out.vEgo > max(self.params.STEER_GLOBAL_MIN_SPEED, self.CP.minSteerSpeed)
+      dashed_lanes = self.dashed_lanes
+      steer_maxed = False
+      if self.CP.flags & HondaFlags.BOSCH_CANFD:
+        # dashed while lane keeping is switched on, solid only while a steering command below the limit is being sent
+        dashed_lanes = CC_SP.mads.enabled if CC_SP.mads.available else hud_control.lanesVisible
+        steer_maxed = abs(apply_torque) >= self.params.STEER_MAX
+        steering_shown = CC.latActive and not steer_maxed
+        if steering_shown != self.hud_steering_shown:
+          self.hud_steering_shown = steering_shown
+          self.hud_state_change_frames = HUD_STATE_CHANGE_FRAMES
       can_sends.extend(hondacan.create_lkas_hud(self.packer, self.CAN.lkas, self.CP, hud_control, CC.latActive,
-                                                steering_available, alert_steer_required, CS.lkas_hud, self.dashed_lanes))
+                                                steering_available, alert_steer_required, CS.lkas_hud, dashed_lanes,
+                                                steer_maxed, self.hud_state_change_frames > 0, CS.out.steerFaultPermanent))
+      self.hud_state_change_frames = max(0, self.hud_state_change_frames - 1)
 
       if self.CP.openpilotLongitudinalControl:
         # TODO: combining with create_acc_hud block above will change message order and will need replay logs regenerated
@@ -253,7 +276,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, self.packer, self.frame,
-                                                                       self.last_button_frame, self.CAN))
+                                                                       self.last_button_frame, self.CAN, CS.scm_ambient_light))
+
+    # CAN FD: the camera's copy of the steering wheel buttons, with openpilot's own LKAS press only while engaged
+    if self.camera_buttons is not None:
+      engaged = CC.enabled and not pcm_cancel_cmd and not CC.cruiseControl.resume
+      can_sends.extend(self.camera_buttons.update(self.frame, CS, engaged))
 
     new_actuators = actuators.as_builder()
     new_actuators.speed = self.speed
