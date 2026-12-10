@@ -60,6 +60,11 @@ class CarControllerParams:
       # Odyssey MMR uses up to 2560 for LKA; higher RDM commands are nonlinear and also apply brake drag.
       self.STEER_MAX = 2560
 
+    if CP.carFingerprint in (CAR.HONDA_PILOT_4G, CAR.HONDA_PILOT_4G_MMR):
+      # alpha longitudinal pedal tuning: a wider range of gas commands, up to the most the panda lets through.
+      # The 2026 Pilot's own cruise sends about 1000 per m/s^2 of pedal force, which is this table's slope
+      self.BOSCH_GAS_LOOKUP_V = [0, 2000]
+
 
 class HondaSafetyFlags(IntFlag):
   ALT_BRAKE = 1

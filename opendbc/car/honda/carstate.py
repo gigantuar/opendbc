@@ -2,8 +2,9 @@ import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.honda.canfd_long import RadarWatch
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
                                                  GearShifter, CarControllerParams
@@ -17,6 +18,14 @@ ButtonType = structs.CarState.ButtonEvent.Type
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
+
+
+# CAN FD: the car sends SCM_BUTTONS every 40 ms. After this long without one there is nothing current to copy to
+# the camera, so the copy stops instead of repeating an old frame.
+SCM_BUTTONS_FRESH_FRAMES = round(0.2 / DT_CTRL)
+
+# CAN FD with openpilot longitudinal: a cruise fault reported in the first seconds is one left over from before the start
+STARTUP_FAULT_FRAMES = round(10 / DT_CTRL)
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -42,6 +51,21 @@ class CarState(CarStateBase, CarStateExt):
     self.brake_switch_prev = False
     self.brake_switch_active = False
     self.low_speed_alert = False
+    self.steer_control_active = True
+
+    # CAN FD: what the car's SCM_BUTTONS carries besides the buttons, and whether one has arrived recently.
+    # Used for the frames openpilot sends in the car's place (see carcontroller)
+    self.scm_ambient_light: float | None = None
+    self.scm_ones_boh = 0
+    self.scm_buttons_age = SCM_BUTTONS_FRESH_FRAMES + 1  # control frames since the last one
+    self.scm_buttons_fresh = False
+
+    # CAN FD with openpilot longitudinal
+    self.radar_watch = RadarWatch() if CP.flags & HondaFlags.BOSCH_CANFD and CP.openpilotLongitudinalControl else None
+    self.long_active = False  # these two are set by the controller
+    self.plan_accel = 0.0
+    self.v_ego_held = 0.0
+    self.startup_fault_frames = STARTUP_FAULT_FRAMES
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -71,6 +95,12 @@ class CarState(CarStateBase, CarStateExt):
     prev_cruise_setting = self.cruise_setting
     self.cruise_setting = cp.vl["SCM_BUTTONS"]["CRUISE_SETTING"]
     self.cruise_buttons = cp.vl["SCM_BUTTONS"]["CRUISE_BUTTONS"]
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      self.scm_ambient_light = cp.vl["SCM_BUTTONS"]["AMBIENT_LIGHT_MAYBE"]
+      self.scm_ones_boh = cp.vl["SCM_BUTTONS"]["ONES_BOH"]
+      arrived = len(cp.vl_all["SCM_BUTTONS"]["CRUISE_BUTTONS"]) > 0
+      self.scm_buttons_age = 0 if arrived else min(self.scm_buttons_age + 1, SCM_BUTTONS_FRESH_FRAMES + 1)
+      self.scm_buttons_fresh = self.scm_buttons_age <= SCM_BUTTONS_FRESH_FRAMES
 
     # used for car hud message
     # TODO: find CAR_SPEED for HONDA_ODYSSEY_TWN or use ACC_HUD w/ detection
@@ -84,8 +114,18 @@ class CarState(CarStateBase, CarStateExt):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    if self.radar_watch is None:
+      ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+      ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    else:
+      # The car's speed signal snaps to zero shortly before the car has stopped. While openpilot is slowing the car,
+      # the speed carries on from the last one at the planned acceleration instead, so the stop is controlled to its end
+      if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+        self.v_ego_held = max(self.v_ego_held + self.plan_accel * DT_CTRL, 0.0)
+      else:
+        self.v_ego_held = ret.vEgoRaw
+      ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_held)
+      ret.standstill = self.v_ego_held < 1e-5
 
     # doorOpen is true if we can find any door open, but signal locations vary, and we may only see the driver's door
     # TODO: Test the eight Nidec cars without SCM signals for driver's door state, may be able to consolidate further
@@ -112,6 +152,10 @@ class CarState(CarStateBase, CarStateExt):
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
 
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      # whether the power steering is acting on the steering commands it receives
+      self.steer_control_active = bool(cp.vl["STEER_STATUS"]["STEER_CONTROL_ACTIVE"])
+
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
       ret.steerFaultTemporary = False
@@ -129,7 +173,7 @@ class CarState(CarStateBase, CarStateExt):
       ret.accFaulted = bool(cp.vl["CRUISE_FAULT_STATUS"]["CRUISE_FAULT"])
     else:
       if self.CP.openpilotLongitudinalControl:
-        if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (self.CP.flags & HondaFlags.BOSCH_ALT_BRAKE):
+        if (self.CP.carFingerprint == CAR.ACURA_MDX_4G or self.CP.flags & HondaFlags.BOSCH_CANFD) and (self.CP.flags & HondaFlags.BOSCH_ALT_BRAKE):
           ret.accFaulted = bool(cp.vl["BRAKE_MODULE"]["CRUISE_FAULT"])
         else:
           ret.accFaulted = bool(cp.vl[self.brake_error_msg]["BRAKE_ERROR_1"] or cp.vl[self.brake_error_msg]["BRAKE_ERROR_2"])
@@ -201,6 +245,15 @@ class CarState(CarStateBase, CarStateExt):
     ret.cruiseState.enabled = cp.vl["POWERTRAIN_DATA"]["ACC_STATUS"] != 0
     ret.cruiseState.available = bool(cp.vl[self.car_state_scm_msg]["MAIN_ON"])
 
+    if self.radar_watch is not None and self.startup_fault_frames > 0:
+      # The brake module can start a drive with a cruise fault from the last one, which it drops by itself. openpilot
+      # answers a fault with "restart the car", so during the start-up time a fault shows as cruise not available
+      # instead. One that is still there afterwards is a fault
+      self.startup_fault_frames -= 1
+      if ret.accFaulted:
+        ret.accFaulted = False
+        ret.cruiseState.available = False
+
     # Gets rid of Pedal Grinding noise when brake is pressed at slow speeds for some models
     if self.CP.carFingerprint in (CAR.HONDA_PILOT, CAR.HONDA_RIDGELINE):
       if ret.deprecated.brake > 0.1:
@@ -219,8 +272,10 @@ class CarState(CarStateBase, CarStateExt):
       ret.stockFcw = cp_cam.vl["BRAKE_COMMAND"]["FCW"] != 0
       self.acc_hud = cp_cam.vl["ACC_HUD"]
       self.stock_brake = cp_cam.vl["BRAKE_COMMAND"]
-    if self.CP.flags & HondaFlags.BOSCH_RADARLESS:
+    if self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD):
       self.lkas_hud = cp_cam.vl["LKAS_HUD"]
+    if self.radar_watch is not None:
+      self.radar_watch.update(cp, can_parsers[Bus.radar])
 
     if self.CP.flags & HondaFlags.HAS_BSM:
       # BSM messages are on B-CAN, requires a panda forwarding B-CAN messages to CAN 0
@@ -233,16 +288,20 @@ class CarState(CarStateBase, CarStateExt):
       *create_button_events(self.cruise_setting, prev_cruise_setting, SETTINGS_BUTTONS_DICT),
     ]
 
-    CarStateExt.update_ext(self, ret, can_parsers)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     return ret, ret_sp
 
   def get_can_parsers(self, CP, CP_SP):
+    pt_messages, radar_messages = RadarWatch.messages() if self.radar_watch is not None else ([], [])
     parsers = {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).camera),
     }
     if CP.flags & HondaFlags.HAS_BSM:
       parsers[Bus.body] = CANParser(DBC[CP.carFingerprint][Bus.body], [], CanBus(CP).radar)
+    if self.radar_watch is not None:
+      # the radar's own bus, read with the same message definitions
+      parsers[Bus.radar] = CANParser(DBC[CP.carFingerprint][Bus.pt], radar_messages, CanBus(CP).radar)
 
     return parsers

@@ -3,6 +3,7 @@ import numpy as np
 from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
+from opendbc.car.honda.canfd_long import GasBrake, clear_radar_fault_codes
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
 from opendbc.car.honda.carcontroller import CarController
@@ -51,9 +52,9 @@ class CarInterface(CarInterfaceBase):
       # Disable the radar and let openpilot control longitudinal
       # WARNING: THIS DISABLES AEB!
       # If Bosch radarless, this blocks ACC messages from the camera
-      # TODO: get radar disable working on Bosch CANFD
-      ret.alphaLongitudinalAvailable = not (ret.flags & HondaFlags.BOSCH_CANFD)
-      ret.openpilotLongitudinalControl = alpha_long and not (ret.flags & HondaFlags.BOSCH_CANFD)
+      # On CAN FD the radar is silenced from the controller, once the comma's relay is open
+      ret.alphaLongitudinalAvailable = True
+      ret.openpilotLongitudinalControl = alpha_long
       ret.pcmCruise = not ret.openpilotLongitudinalControl
     else:
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hondaNidec)]
@@ -88,6 +89,8 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelay = 0.5 # s
       if ret.flags & HondaFlags.BOSCH_RADARLESS:
         ret.stopAccel = CarControllerParams.BOSCH_ACCEL_MIN  # stock uses -4.0 m/s^2 once stopped but limited by safety model
+      elif ret.flags & HondaFlags.BOSCH_CANFD and ret.openpilotLongitudinalControl:
+        ret.longitudinalActuatorDelay = 0.05  # s, the car follows the acceleration command almost at once
     else:
       # default longitudinal tuning for all hondas
       ret.longitudinalTuning.kiBP = [0., 5., 35.]
@@ -234,6 +237,10 @@ class CarInterface(CarInterfaceBase):
       if 0x223 in fingerprint[CAN.pt]:
         ret.flags |= HondaFlagsSP.HYBRID_ALT_BRAKEHOLD.value
 
+    # the camera's CAMERA_MESSAGES carries the speed limit signs it reads
+    if candidate in HONDA_BOSCH_CANFD and 0x35E in fingerprint[CAN.camera]:
+      ret.flags |= HondaFlagsSP.HAS_CAMERA_MESSAGES.value
+
     if candidate == CAR.HONDA_CIVIC:
       if ret.flags & HondaFlagsSP.EPS_MODIFIED:
         stock_cp.lateralTuning.pid.kpV, stock_cp.lateralTuning.pid.kiV = [[0.3], [0.1]]
@@ -287,11 +294,30 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def init(CP, CP_SP, can_recv, can_send, communication_control=None):
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
+      if CP.flags & HondaFlags.BOSCH_CANFD and communication_control is None:
+        # The radar is not silenced here but from the controller, once the panda lets openpilot's commands through
+        clear_radar_fault_codes(can_recv, can_send, CanBus(CP).pt)
+        return
+
       # 0x80 silences response
       if communication_control is None:
         communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.DISABLE_RX_DISABLE_TX,
                                        uds.MESSAGE_TYPE.NORMAL_AND_NETWORK_MANAGEMENT])
       disable_ecu(can_recv, can_send, bus=CanBus(CP).pt, addr=0x18DAB0F1, com_cont_req=communication_control)
+
+  @property
+  def _gas_brake(self) -> GasBrake | None:
+    radar_stand_in = self.CC.radar_stand_in if isinstance(self.CC, CarController) else None
+    return radar_stand_in.gas_brake if radar_stand_in is not None else None
+
+  def get_learned_values(self) -> dict[str, float]:
+    gas_brake = self._gas_brake
+    return dict(gas_brake.learned) if gas_brake is not None else {}
+
+  def set_learned_values(self, values: dict[str, float]) -> None:
+    gas_brake = self._gas_brake
+    if gas_brake is not None:
+      gas_brake.set_learned(values)
 
   @staticmethod
   def deinit(CP, can_recv, can_send):

@@ -50,6 +50,14 @@ class CarInterfaceBaseSP:
   def torque_from_lateral_accel_in_torque_space(self) -> TorqueFromLateralAccelCallbackTypeTorqueSpace:
     return self.torque_from_lateral_accel_linear_in_torque_space
 
+  # Values the car code learns while driving, by the name each is saved under. The car code doesn't touch the settings
+  # store: openpilot hands in what it has saved after start-up, and saves what the car code reports from time to time.
+  def get_learned_values(self) -> dict[str, float]:
+    return {}
+
+  def set_learned_values(self, values: dict[str, float]) -> None:
+    pass
+
 
 class NanoFFModel:
   def __init__(self, weights_loc: str, platform: str):

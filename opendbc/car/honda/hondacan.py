@@ -76,14 +76,17 @@ def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_ca
   return packer.make_can_msg("BRAKE_COMMAND", CAN.pt, values)
 
 
-def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP):
+def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP, gas_force=None):
   commands = []
   min_gas_accel = CarControllerParams.BOSCH_GAS_LOOKUP_BP[0]
+  # with a pedal force given, its sign decides between gas and brake instead of the acceleration
+  gas_wanted = accel > min_gas_accel if gas_force is None else gas_force > 0
+  brake_wanted = accel < min_gas_accel if gas_force is None else gas_force < 0
 
   control_on = 5 if enabled else 0
-  gas_command = gas if active and accel > min_gas_accel else -30000
+  gas_command = gas if active and gas_wanted else -30000
   accel_command = accel if active else 0
-  braking = 1 if active and accel < min_gas_accel else 0
+  braking = 1 if active and brake_wanted else 0
   standstill = 1 if active and stopping_counter > 0 else 0
   standstill_release = 1 if active and stopping_counter == 0 else 0
 
@@ -153,6 +156,10 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
     'SET_ME_X01_2': 1,
   }
 
+  if CP.flags & HondaFlags.BOSCH_CANFD:
+    acc_hud_values['SET_ME_X01'] = int(enabled)
+    acc_hud_values['SET_ME_X01_2'] = int(enabled)
+
   if CP.flags & HondaFlags.BOSCH:
     acc_hud_values['ACC_ON'] = int(enabled)
     acc_hud_values['FCM_OFF'] = 1
@@ -171,7 +178,8 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
   return packer.make_can_msg("ACC_HUD", bus, acc_hud_values)
 
 
-def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes):
+def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes,
+                    steer_maxed=False, state_change=True, steer_fault=False):
   commands = []
 
   lkas_hud_values = {
@@ -191,6 +199,15 @@ def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available
     # TODO: needed for Bosch CAN FD?
     if CP.flags & HondaFlags.BOSCH_RADARLESS:
       lkas_hud_values['LKAS_PROBLEM'] = lkas_hud['LKAS_PROBLEM']
+
+  if CP.flags & HondaFlags.BOSCH_CANFD:
+    # The dash shows lane keeping as switched on (dashed) and as steering (solid) separately, so the driver can see when
+    # it is on but not steering, which includes a steering command at its limit. Each change is announced by a pulse of
+    # LKAS_STATE_CHANGE instead of holding it high.
+    lkas_hud_values['SOLID_LANES'] = lat_active and not steer_maxed
+    lkas_hud_values['DASHED_LANES'] = dashed_lanes
+    lkas_hud_values['LKAS_STATE_CHANGE'] = state_change
+    lkas_hud_values['LKAS_PROBLEM'] = steer_fault
 
   if not (CP.flags & HondaFlags.BOSCH_EXT_HUD):
     lkas_hud_values['RDM_OFF'] = 1
@@ -224,14 +241,92 @@ def create_legacy_brake_command(packer, bus):
   return packer.make_can_msg("LEGACY_BRAKE_COMMAND", bus, {})
 
 
-def spam_buttons_command(packer, CAN, button_val, CP):
+# CAN FD: the messages openpilot sends in the radar's place while the radar is silenced
+
+def create_radar_hud_canfd(packer, bus, acc_on, just_engaged):
+  values = {
+    'ACC_ON': acc_on,
+    # the radar raises this for a few seconds after ACC engages or resumes, never for a whole engagement
+    'CMBS_ENABLED_MAYBE': acc_on and just_engaged,
+    'SET_ME_X01': 1,
+    'SET_ME_X01_2': 1,
+  }
+  return packer.make_can_msg("RADAR_HUD_CANFD", bus, values)
+
+
+def create_bosch_supplemental_canfd(packer, bus):
+  values = {
+    'SET_ME_X01': 0x01,
+    'SET_ME_X41': 0x41,
+  }
+  return packer.make_can_msg("BOSCH_SUPPLEMENTAL_CANFD", bus, values)
+
+
+def create_radar_lead_canfd(packer, bus, reference_counter, lane_path_length, left_lane, right_lane):
+  # no lead car is reported in these: openpilot does its own following. They carry what the dash needs to draw the lane
+  radar_lead_values = {
+    'CNTR_REF': reference_counter,
+    'SET_ME_X01': 1,
+    'TARGET_SPEED_MAYBE': 140,
+    'LEFT_LANE': 3 if left_lane else 0,
+    'RIGHT_LANE': 3 if right_lane else 0,
+    'LANE_PATH_LENGTH': lane_path_length,
+  }
+  radar_lead2_values = {
+    'SET_ME_X88': 0x88,
+    'SET_ME_X78': 0x78,
+    'LEAD_DISTANCE_MAYBE': 0,
+  }
+  return [packer.make_can_msg("RADAR_LEAD", bus, radar_lead_values),
+          packer.make_can_msg("RADAR_LEAD2", bus, radar_lead2_values)]
+
+
+def create_lane_path(packer, bus, mux, offsets):
+  # one frame of the lane the dash draws: the four offsets the multiplexer value stands for
+  first = ((mux - 1) % 16) * 4
+  values = {'MUX': mux}
+  values.update({f'PATH_OFFSET_{i + 1}': offsets[first + i] for i in range(4)})
+  return packer.make_can_msg("LANE_PATH", bus, values)
+
+
+def create_hud_object(packer, bus, mux, hud_object=None):
+  # one slot of the cars the dash draws; without an object, the values the radar sends for an empty slot
+  values = {
+    'MUX': mux,
+    'OBJECT_ID': 0,
+    'IS_LEAD_CAR': 0,
+    'CAR_TYPE': -1,
+    'ROTATION': -128,
+    'LONG_DIST': 196.9,
+    'LAT_DIST': 204.7,
+  }
+  if hud_object is not None:
+    values.update(hud_object)
+  return packer.make_can_msg("HUD_OBJECTS", bus, values)
+
+
+def spam_buttons_command(packer, CAN, button_val, CP, ambient_light=None):
   values = {
     'CRUISE_BUTTONS': button_val,
     'CRUISE_SETTING': 0,
   }
+  if ambient_light is not None:
+    # CAN FD: the car's own frames carry this sensor value, so a frame sent among them repeats it
+    values['AMBIENT_LIGHT_MAYBE'] = ambient_light
   # send buttons to camera on radarless (camera does ACC) cars
   bus = CAN.camera if CP.flags & HondaFlags.BOSCH_RADARLESS else CAN.pt
   return packer.make_can_msg("SCM_BUTTONS", bus, values)
+
+
+def create_camera_buttons(packer, CAN, cruise_buttons, cruise_setting, ambient_light, ones_boh):
+  # CAN FD: openpilot's copy of the car's SCM_BUTTONS for the camera. It repeats everything the car sends
+  values = {
+    'CRUISE_BUTTONS': cruise_buttons,
+    'CRUISE_SETTING': cruise_setting,
+    'AMBIENT_LIGHT_MAYBE': ambient_light,
+    'ONES_BOH': ones_boh,
+  }
+  return packer.make_can_msg("SCM_BUTTONS", CAN.camera, values)
 
 
 def honda_checksum(address: int, sig, d: bytearray) -> int:
@@ -248,5 +343,7 @@ def honda_checksum(address: int, sig, d: bytearray) -> int:
     s += (x & 0xF) + (x >> 4)
   s = 8 - s
   if extended:
-    s += 3
+    # Every 29-bit address of the 2026 Pilot, all above 0x6000000, checks out with 10. The 3 comes from the two
+    # addresses known before, 0x33DA and 0x33DB. Where between them the rule changes isn't known
+    s += 10 if address > 0x100000 else 3
   return s & 0xF

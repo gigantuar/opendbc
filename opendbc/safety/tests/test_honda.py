@@ -583,9 +583,324 @@ class TestHondaBoschCANFDSafetyBase(TestHondaBoschSafetyBase):
   STEER_BUS = 0
   BUTTONS_BUS = 0
 
-  TX_MSGS = [[0xE4, 0], [0x296, 0], [0x33D, 0]]
+  TX_MSGS = [[0xE4, 0], [0x296, 0], [0x296, 2], [0x33D, 0]]
   FWD_BLACKLISTED_ADDRS = {2: [0xE4, 0x33D]}
   RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x33D)}
+
+  # openpilot sends the camera (bus 2) its own copy of the car's SCM_BUTTONS, with an LKAS press left out. The only
+  # frames allowed there repeat one of the car's last two frames; while engaged, an LKAS press may be added
+
+  cnt_scm_buttons = 0
+
+  def _scm_buttons_msg(self, buttons=Btn.NONE, setting=0, ambient=130, ones=1, bus=0):
+    values = {"CRUISE_BUTTONS": buttons, "CRUISE_SETTING": setting, "AMBIENT_LIGHT_MAYBE": ambient, "ONES_BOH": ones}
+    if bus == self.PT_BUS:
+      # the car's frames keep their own counter sequence, whatever openpilot sends in between
+      values["COUNTER"] = self.__class__.cnt_scm_buttons % 4
+      self.__class__.cnt_scm_buttons += 1
+    return self.packer.make_can_msg_safety("SCM_BUTTONS", bus, values)
+
+  def _tx_copy(self, engaged=False, **values):
+    # a frame from openpilot to the camera
+    self.safety.set_controls_allowed(engaged)
+    return self._tx(self._scm_buttons_msg(bus=2, **values))
+
+  def _fresh(self):
+    return self.safety.safety_a.state.honda_op_buttons_fresh
+
+  def test_buttons_fwd(self):
+    # the car's SCM_BUTTONS forward to the camera unless openpilot's copies are getting through, engaged or not
+    for engaged in (False, True):
+      with self.subTest(engaged=engaged):
+        self._reset_safety_hooks()
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+        self._rx(self._scm_buttons_msg())
+        self.assertTrue(self._tx_copy(engaged))
+        self.assertEqual(10, self._fresh())
+        self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+
+        # each SCM_BUTTONS from the car ages the copy by one: still blocked on the last tick, forwarded after it
+        for _ in range(9):
+          self._rx(self._scm_buttons_msg())
+        self.assertEqual(1, self._fresh())
+        self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+        self._rx(self._scm_buttons_msg())
+        self.assertEqual(0, self._fresh())
+        self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+        self._rx(self._scm_buttons_msg())
+        self.assertEqual(0, self._fresh())
+
+        # the next copy starts the block again, with main cruise off too
+        self._rx(self._acc_state_msg(False))
+        self.assertTrue(self._tx_copy(engaged))
+        self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+
+  def test_buttons_fwd_scope(self):
+    # with openpilot's copies getting through, only SCM_BUTTONS from the car (bus 0) is blocked: other messages from
+    # the car, and anything from the camera, keep forwarding
+    self._rx(self._scm_buttons_msg())
+    self.assertTrue(self._tx_copy())
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x295))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x297))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x1A6))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x296))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(1, 0x296))  # nothing is forwarded from bus 1
+
+  def test_stock_buttons_state(self):
+    # the car's last two frames are kept, signal bits only: counter and checksum don't count
+    state = self.safety.safety_a.state
+    self.assertFalse(state.honda_stock_buttons_valid)
+    self.assertFalse(state.honda_stock_buttons_prev_valid)
+    self._rx(self._scm_buttons_msg(Btn.SET, setting=3, ambient=0x55))
+    self.assertTrue(state.honda_stock_buttons_valid)
+    self.assertFalse(state.honda_stock_buttons_prev_valid)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons)
+    self._rx(self._scm_buttons_msg(Btn.SET, setting=3, ambient=0x55))
+    self.assertTrue(state.honda_stock_buttons_prev_valid)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons_prev)
+    self.assertEqual(0x6C005580, state.honda_stock_buttons)
+    self._rx(self._scm_buttons_msg(ones=0))
+    self.assertEqual(0x6C005580, state.honda_stock_buttons_prev)
+    self.assertEqual(0x00008200, state.honda_stock_buttons)
+
+  def test_stock_buttons_only_from_0x296(self):
+    # the buttons rx check also accepts Nidec's 0x1A6 SCM_BUTTONS (8 bytes): such a frame is never kept for the copy
+    ilx_packer = common.CANPackerSafety("acura_ilx_2016_can_generated")
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._rx(ilx_packer.make_can_msg_safety("SCM_BUTTONS", self.PT_BUS, {"CRUISE_BUTTONS": Btn.MAIN})))
+    self.assertFalse(self.safety.get_controls_allowed())  # it was read as a button frame
+    self.assertFalse(self.safety.safety_a.state.honda_stock_buttons_valid)
+    for engaged in (False, True):
+      self.assertFalse(self._tx_copy(engaged, buttons=Btn.MAIN, ambient=0, ones=0))
+
+  def test_buttons_copy_needs_stock_frame(self):
+    # before a frame from the car has been seen (e.g. after a mode change), nothing is a copy, engaged or not
+    for engaged in (False, True):
+      self.assertFalse(self._tx_copy(engaged))
+      self.assertFalse(self._tx_copy(engaged, ambient=0, ones=0))
+      self.assertFalse(self._tx_copy(engaged, buttons=Btn.CANCEL))
+      self.assertFalse(self._tx_copy(engaged, setting=1))
+    self.assertEqual(0, self._fresh())
+
+  def test_buttons_copy_tx(self):
+    # an exact copy of what the driver is pressing is allowed; anything else isn't, engaged or not
+    for buttons in (Btn.NONE, Btn.MAIN, Btn.CANCEL, Btn.SET, Btn.RESUME, 5, 6, 7):
+      for setting in (0, 2, 3):
+        for ambient in (0, 127, 130, 255):
+          for engaged in (False, True):
+            with self.subTest(buttons=buttons, setting=setting, ambient=ambient, engaged=engaged):
+              self._reset_safety_hooks()
+              self._rx(self._scm_buttons_msg(buttons, setting, ambient))
+              self._rx(self._scm_buttons_msg(buttons, setting, ambient))
+              self.assertTrue(self._tx_copy(engaged, buttons=buttons, setting=setting, ambient=ambient))
+              for other in range(8):
+                if other != buttons:
+                  self.assertFalse(self._tx_copy(engaged, buttons=other, setting=setting, ambient=ambient))
+              for other in range(4):
+                if other != setting:
+                  # the one thing openpilot may add is an LKAS press, and only while engaged
+                  self.assertEqual(engaged and other == 1, self._tx_copy(engaged, buttons=buttons, setting=other, ambient=ambient))
+              for other in (ambient ^ 0x01, ambient ^ 0x80):
+                self.assertFalse(self._tx_copy(engaged, buttons=buttons, setting=setting, ambient=other))
+                self.assertFalse(self._tx_copy(engaged, buttons=buttons, setting=1, ambient=other))
+              self.assertFalse(self._tx_copy(engaged, buttons=buttons, setting=setting, ambient=ambient, ones=0))
+
+  def test_buttons_copy_lkas_left_out(self):
+    # the driver's LKAS press (CRUISE_SETTING 1) is the one thing a copy leaves out
+    for buttons in (Btn.NONE, Btn.SET):
+      self._reset_safety_hooks()
+      self._rx(self._scm_buttons_msg(buttons, setting=1))
+      self.assertTrue(self._tx_copy(buttons=buttons, setting=0))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=1))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=2))
+      self.assertFalse(self._tx_copy(buttons=buttons, setting=3))
+      # engaged: left out the same way, or openpilot's own press
+      self.assertTrue(self._tx_copy(True, buttons=buttons, setting=0))
+      self.assertTrue(self._tx_copy(True, buttons=buttons, setting=1))
+      self.assertFalse(self._tx_copy(True, buttons=buttons, setting=2))
+      self.assertFalse(self._tx_copy(True, buttons=buttons, setting=3))
+    # not pressed by the driver: LKAS in a copy is refused too, and so is LKAS riding on a cancel
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg())
+    self.assertFalse(self._tx_copy(setting=1))
+    self.assertFalse(self._tx_copy(buttons=Btn.CANCEL, setting=1))
+
+  def test_buttons_lkas_press_engaged(self):
+    # engaged, openpilot may press LKAS itself (to switch the camera's lane keeping off), on top of whatever the
+    # driver is pressing, and nothing else
+    for buttons, setting in ((Btn.NONE, 0), (Btn.RESUME, 0), (Btn.NONE, 3), (Btn.SET, 2)):
+      with self.subTest(buttons=buttons, setting=setting):
+        self._reset_safety_hooks()
+        self._rx(self._scm_buttons_msg(buttons, setting))
+        self.assertFalse(self._tx_copy(False, buttons=buttons, setting=1))
+        self.assertEqual(0, self._fresh())
+        self.assertTrue(self._tx_copy(True, buttons=buttons, setting=1))
+        self.assertEqual(10, self._fresh())
+        self.assertFalse(self._tx_copy(True, buttons=Btn.MAIN, setting=1))
+        self.assertFalse(self._tx_copy(True, buttons=buttons, setting=1, ambient=131))
+        self.assertFalse(self._tx_copy(True, buttons=buttons, setting=1, ones=0))
+
+  def test_buttons_copy_trails_by_one(self):
+    # the copy can trail the car by one frame: a copy of the previous frame is allowed, one from two frames back isn't
+    for engaged in (False, True):
+      with self.subTest(engaged=engaged):
+        self._reset_safety_hooks()
+        self._rx(self._scm_buttons_msg())
+        self._rx(self._scm_buttons_msg(Btn.SET))
+        self.assertTrue(self._tx_copy(engaged, buttons=Btn.SET))
+        self.assertTrue(self._tx_copy(engaged))
+        self._rx(self._scm_buttons_msg(ambient=131))
+        self.assertTrue(self._tx_copy(engaged, ambient=131))
+        self.assertTrue(self._tx_copy(engaged, buttons=Btn.SET))
+        self.assertFalse(self._tx_copy(engaged))
+        self._rx(self._scm_buttons_msg(ambient=131))
+        self.assertTrue(self._tx_copy(engaged, ambient=131))
+        self.assertFalse(self._tx_copy(engaged, buttons=Btn.SET))
+
+  def test_buttons_copy_unnamed_bits(self):
+    # bits no signal covers: the car's are 0, and a copy must leave them 0. Changing any other bit of a copy (but
+    # COUNTER and CHECKSUM, byte 3 bits 5-0) makes it no longer a copy
+    for engaged in (False, True):
+      self._reset_safety_hooks()
+      self._rx(self._scm_buttons_msg(setting=2))
+      self._rx(self._scm_buttons_msg(setting=2))
+      msg = self._scm_buttons_msg(setting=2, bus=2)  # keep the packet alive while reading its data
+      dat = bytes(msg[0].data)[:4]
+      self.safety.set_controls_allowed(engaged)
+      self.assertTrue(self._tx(libsafety_py.make_CANPacket(0x296, 2, dat)))
+      for byte in range(4):
+        for bit in range(8):
+          noisy = bytearray(dat)
+          noisy[byte] ^= 1 << bit
+          counter_or_checksum = byte == 3 and bit < 6
+          self.assertEqual(counter_or_checksum, self._tx(libsafety_py.make_CANPacket(0x296, 2, bytes(noisy))), f"{engaged=} {byte=} {bit=}")
+
+  def test_buttons_copy_freshness(self):
+    self._rx(self._scm_buttons_msg())
+    self._rx(self._scm_buttons_msg())
+    # only a copy is allowed, and only a copy keeps the car's own frames blocked
+    for engaged in (False, True):
+      self.assertFalse(self._tx_copy(engaged, buttons=Btn.CANCEL))
+      self.assertFalse(self._tx_copy(engaged, buttons=Btn.SET))
+    self.assertEqual(0, self._fresh())
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertTrue(self._tx_copy())
+    self.assertEqual(10, self._fresh())
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    # the same frame to the car's side (bus 0) is a different message: not allowed as a copy, and no top-up
+    self._rx(self._scm_buttons_msg())
+    self.assertFalse(self._tx(self._scm_buttons_msg(bus=0)))
+    self.assertEqual(9, self._fresh())
+    # openpilot stuck on a stale copy: once the driver's frames change, it's refused and the block runs out
+    self._rx(self._scm_buttons_msg(ambient=10))
+    self._rx(self._scm_buttons_msg(ambient=10))
+    for _ in range(6):
+      self.assertFalse(self._tx_copy())
+      self._rx(self._scm_buttons_msg(ambient=10))
+    self.assertEqual(1, self._fresh())
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self._rx(self._scm_buttons_msg(ambient=10))
+    self.assertEqual(0, self._fresh())
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, 0x296))
+
+  def test_buttons_copy_expires(self):
+    # the car's frames are forgotten once it has been silent for 0.4 s, so a button held in its last frame can't be
+    # repeated to the camera while it stays silent
+    state = self.safety.safety_a.state
+    for engaged in (False, True):
+      with self.subTest(engaged=engaged):
+        self._reset_safety_hooks()
+        self.safety.set_timer(1_000_000)
+        self._rx(self._scm_buttons_msg(Btn.RESUME))
+        self._rx(self._scm_buttons_msg(Btn.RESUME))
+        self.safety.set_timer(1_400_000)
+        self.assertTrue(self._tx_copy(engaged, buttons=Btn.RESUME))
+        self.assertTrue(state.honda_stock_buttons_valid and state.honda_stock_buttons_prev_valid)
+        self.safety.set_timer(1_400_001)
+        self.assertFalse(self._tx_copy(engaged, buttons=Btn.RESUME))
+        self.assertFalse(state.honda_stock_buttons_valid or state.honda_stock_buttons_prev_valid)
+        # forgotten for good, not only while the clock says so: the microsecond clock wraps every 71 minutes
+        self.safety.set_timer(1_000_000)
+        self.assertFalse(self._tx_copy(engaged, buttons=Btn.RESUME))
+        # the car's next frame starts it again, at the time it arrives
+        self.safety.set_timer(5_000_000)
+        self._rx(self._scm_buttons_msg(Btn.RESUME))
+        self.assertTrue(self._tx_copy(engaged, buttons=Btn.RESUME))
+        self.assertEqual(5_000_000, state.honda_stock_buttons_ts)
+        self.assertFalse(state.honda_stock_buttons_prev_valid)
+    self.safety.set_timer(0)
+
+  def test_buttons_copy_expires_unasked(self):
+    # the forgetting doesn't wait for openpilot to offer a frame. When the car's frames come back after a silence, the
+    # one from before it doesn't count as the frame before the new one, however long the silence was
+    state = self.safety.safety_a.state
+    for engaged in (False, True):
+      for silence, kept in ((400_000, True), (400_001, False), (2_000_000, False), (600_000_000, False)):
+        with self.subTest(engaged=engaged, silence=silence):
+          self._reset_safety_hooks()
+          self.safety.set_timer(1_000_000)
+          self._rx(self._scm_buttons_msg(Btn.SET))
+          self._rx(self._scm_buttons_msg(Btn.SET))
+          self.safety.set_timer(1_000_000 + silence)
+          self._rx(self._scm_buttons_msg())  # the car is back, with nothing pressed
+          self.assertTrue(state.honda_stock_buttons_valid)
+          self.assertEqual(kept, state.honda_stock_buttons_prev_valid)
+          self.assertEqual(kept, self._tx_copy(engaged, buttons=Btn.SET))
+          self.assertTrue(self._tx_copy(engaged))
+    self.safety.set_timer(0)
+
+  def test_buttons_copy_expires_with_the_car_still_heard(self):
+    # any other message from the car notices that the buttons have stopped, so their last frames are gone long before
+    # the microsecond clock wraps (71 minutes) and would make them look new again
+    state = self.safety.safety_a.state
+    for engaged in (False, True):
+      with self.subTest(engaged=engaged):
+        self._reset_safety_hooks()
+        self.safety.set_timer(1_000_000)
+        self._rx(self._scm_buttons_msg(Btn.RESUME))
+        self._rx(self._scm_buttons_msg(Btn.RESUME))
+        self.safety.set_timer(1_400_000)
+        self._rx(self._speed_msg(0))
+        self.assertTrue(state.honda_stock_buttons_valid and state.honda_stock_buttons_prev_valid)
+        self.safety.set_timer(1_400_001)
+        self._rx(self._speed_msg(0))
+        self.assertFalse(state.honda_stock_buttons_valid or state.honda_stock_buttons_prev_valid)
+        self.safety.set_timer((1_000_000 + 2**32 + 100_000) % 2**32)  # one wrap and 0.1 s after the last frame
+        self.assertFalse(self._tx_copy(engaged, buttons=Btn.RESUME))
+    self.safety.set_timer(0)
+
+  def test_buttons_fwd_counts_valid_frames(self):
+    # the block on the car's frames is counted down in frames that pass the checksum and counter check. One that
+    # doesn't is neither kept for the copy nor counted
+    self._rx(self._scm_buttons_msg())
+    self.assertTrue(self._tx_copy())
+    self.assertEqual(10, self._fresh())
+    msg = self._scm_buttons_msg(Btn.SET, bus=2)  # keep the packet alive while reading its data
+    dat = bytearray(bytes(msg[0].data)[:4])
+    dat[3] ^= 0x01  # a wrong checksum
+    for _ in range(12):
+      self.assertFalse(self._rx(libsafety_py.make_CANPacket(0x296, 0, bytes(dat))))
+    self.assertEqual(10, self._fresh())
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, 0x296))
+    self.assertFalse(self._tx_copy(buttons=Btn.SET))
+    self.assertTrue(self._tx_copy())
+
+  def test_buttons_tx_car_side(self):
+    # openpilot's own button presses still go to the car's side (bus 0) under the usual rule, as on every Bosch: only
+    # cancel while not engaged. They aren't checked against the car's frames, seen or not, and don't keep the car's
+    # frames from the camera
+    for _ in range(2):
+      self.safety.set_controls_allowed(False)
+      self.assertTrue(self._tx(self._scm_buttons_msg(Btn.CANCEL, bus=0)))
+      self.assertFalse(self._tx(self._scm_buttons_msg(Btn.SET, bus=0)))
+      self.assertFalse(self._tx(self._scm_buttons_msg(Btn.RESUME, bus=0)))
+      self._rx(self._scm_buttons_msg())
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._scm_buttons_msg(Btn.RESUME, ambient=0, ones=0, bus=0)))
+    self.assertEqual(0, self._fresh())
+
+
 class TestHondaBoschCANFDSafety(HondaPcmEnableBase, TestHondaBoschCANFDSafetyBase):
   """
     Covers the Honda Bosch CANFD safety mode with stock longitudinal
@@ -596,6 +911,130 @@ class TestHondaBoschCANFDAltBrakeSafety(HondaPcmEnableBase, TestHondaBoschCANFDS
     Covers the Honda Bosch CANFD safety mode with stock longitudinal and an alternate brake message
   """
   SAFETY_PARAM = HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE
+class TestHondaBoschCANFDLongSafety(TestHondaBoschCANFDSafetyBase, TestHondaBoschLongSafety, TestHondaBoschAltBrakeSafetyBase):
+  """
+    Covers the Honda Bosch CANFD safety mode with longitudinal control, as the car that has it uses it: with an
+    alternate brake message
+  """
+  SAFETY_PARAM = HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.ALT_BRAKE
+
+  # the radar's display messages go to the car and to the camera
+  RADAR_DISPLAY_ADDRS = (0x310, 0x6CD5558, 0x6CD5559, 0xF31AA52, 0xF31AA5C, 0x1A45AA4E)
+  RADAR_ADDR = 0x18DAB0F1
+  RADAR_REPLY_ADDR = 0x18DAF1B0
+
+  TX_MSGS = [[0xE4, 0], [0x1DF, 0], [0x1EF, 0], [0x296, 2], [0x30C, 0], [0x33D, 0],
+             *[[addr, bus] for addr in RADAR_DISPLAY_ADDRS for bus in (0, 2)], [RADAR_ADDR, 0]]
+  FWD_BLACKLISTED_ADDRS = {0: [RADAR_REPLY_ADDR], 2: [0xE4, 0x1DF, 0x33D]}
+  # 0x1DF is to test that radar is disabled
+  RELAY_MALFUNCTION_ADDRS = {0: (0xE4, 0x1DF, 0x33D)}
+
+  TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
+  EXTENDED_SESSION = b"\x02\x10\x03\x00\x00\x00\x00\x00"
+  STOP_TRANSMITTING = b"\x03\x28\x83\x03\x00\x00\x00\x00"
+
+  def _radar_request(self, dat, bus=0):
+    return self._tx(libsafety_py.make_CANPacket(self.RADAR_ADDR, bus, dat))
+
+  def test_diagnostics(self):
+    # tester present keeps the radar silenced. Here the radar is silenced after the safety mode is set, so the two
+    # requests that silence it are allowed too, engaged or not
+    super().test_diagnostics()
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+        self.assertTrue(self._radar_request(request), request.hex())
+        # on the car's side only, and in a frame of 8 bytes only: nothing shorter, and nothing longer that could
+        # carry more behind the request
+        for bus in (1, 2):
+          self.assertFalse(self._radar_request(request, bus=bus), (request.hex(), bus))
+        for length in (4, 7, 12, 16, 64):
+          self.assertFalse(self._radar_request(request[:length].ljust(length, b"\x00")), (request.hex(), length))
+
+  def test_diagnostics_need_the_longitudinal_flag(self):
+    # with the car's own cruise the radar is left alone: nothing may be sent to it, engaged or not, on any bus
+    for param in (HondaSafetyFlags.BOSCH_CANFD, HondaSafetyFlags.BOSCH_CANFD | HondaSafetyFlags.ALT_BRAKE):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, param)
+      self.safety.init_tests()
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+          for bus in (0, 1, 2):
+            self.assertFalse(self._radar_request(request, bus=bus), (param, request.hex(), bus))
+
+  def test_diagnostics_nothing_else(self):
+    # all 8 bytes count: one bit off any of the three requests and it is refused
+    for request in (self.TESTER_PRESENT, self.EXTENDED_SESSION, self.STOP_TRANSMITTING):
+      for byte in range(8):
+        for bit in range(8):
+          other = bytearray(request)
+          other[byte] ^= 1 << bit
+          self.assertFalse(self._radar_request(bytes(other)), other.hex())
+
+    # in particular: nothing that makes the radar transmit again, no other session, no reset, no clearing of fault
+    # codes, no stop transmitting with a reply, and none of the allowed ones in another length byte
+    for request in (b"\x03\x28\x80\x03", b"\x03\x28\x00\x03", b"\x03\x28\x03\x03", b"\x03\x28\x81\x03", b"\x03\x28\x83\x01",
+                    b"\x02\x10\x01", b"\x02\x10\x02", b"\x02\x10\x83", b"\x02\x11\x01", b"\x04\x14\xFF\xFF\xFF",
+                    b"\x02\x3E\x00", b"\x03\x3E\x80", b"\x03\x10\x03", b"\x02\x28\x83\x03", b""):
+      self.assertFalse(self._radar_request(request.ljust(8, b"\x00")), request.hex())
+
+  def test_diagnostics_other_bosch(self):
+    # on the other Bosch cars the radar is silenced before the safety mode is set: only tester present is allowed
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.BOSCH_LONG)
+    self.safety.init_tests()
+    self.assertTrue(self._radar_request(self.TESTER_PRESENT, bus=1))
+    self.assertFalse(self._radar_request(self.EXTENDED_SESSION, bus=1))
+    self.assertFalse(self._radar_request(self.STOP_TRANSMITTING, bus=1))
+
+  def test_radar_display_msgs(self):
+    # the messages openpilot sends in the silenced radar's place, to the car and to the camera. They are for the dash
+    # and carry no command, so they aren't tied to being engaged
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for addr in self.RADAR_DISPLAY_ADDRS:
+        for bus in (0, 2):
+          self.assertTrue(self._tx(common.make_msg(bus, addr, 8)), (hex(addr), bus))
+        self.assertFalse(self._tx(common.make_msg(1, addr, 8)), hex(addr))
+        self.assertFalse(self._tx(common.make_msg(0, addr, 4)), hex(addr))
+
+  def test_radar_display_msgs_not_checked_for_relay(self):
+    # only the gas and brake command shows that the radar is still transmitting, and none of its messages is kept
+    # from the camera
+    for addr in self.RADAR_DISPLAY_ADDRS + (0x1EF, 0x30C):
+      for bus in (0, 2):
+        self._rx(common.make_msg(bus, addr, 8))
+        self.assertFalse(self.safety.get_relay_malfunction(), (hex(addr), bus))
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, addr), hex(addr))
+
+  def test_radar_reply_fwd(self):
+    # the radar's replies to openpilot's requests stay on the car's side; whatever else is on that address pair doesn't
+    self.assertEqual(-1, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, self.RADAR_REPLY_ADDR))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_ADDR))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR - 0x100))
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR + 0x100))
+
+    # with stock longitudinal there are no such requests, and the replies are forwarded like anything else
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.BOSCH_CANFD)
+    self.safety.init_tests()
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+
+    # and it is this car's rule only
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaBosch, HondaSafetyFlags.RADARLESS | HondaSafetyFlags.BOSCH_LONG)
+    self.safety.init_tests()
+    self.assertEqual(2, self.safety.safety_fwd_hook(0, self.RADAR_REPLY_ADDR))
+
+  def test_buttons_tx_car_side(self):
+    # with openpilot longitudinal there is no cruise of the car's to cancel or resume: no button goes to the car's side
+    for _ in range(2):
+      for controls_allowed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        for buttons in (Btn.NONE, Btn.CANCEL, Btn.SET, Btn.RESUME):
+          self.assertFalse(self._tx(self._scm_buttons_msg(buttons, bus=0)), (controls_allowed, buttons))
+      self._rx(self._scm_buttons_msg())
+    self.assertEqual(0, self._fresh())
+
+
 class TestHondaNidecHybridSafety(TestHondaNidecPcmSafety):
   """
     Covers the Honda Nidec safety mode with hybrid brake
