@@ -69,6 +69,9 @@ class DashLane:
   def update(self, model, v_ego: float) -> None:
     """`model` is openpilot's modelV2, or None while there is none"""
     center = self._center(model)
+    # a lane with a value that is not a number is not drawn
+    if center is not None and not all(np.isfinite(c).all() for c in center):
+      center = None
     if center is None or center[0].size < 2 or center[0].max() < DISTANCES[-1]:
       # no lane is drawn, so no line is reported either
       self.left_line = self.right_line = False

@@ -420,6 +420,21 @@ class TestDashLane(unittest.TestCase):
     self._assert_idle()
     self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
 
+  def test_no_lane_from_values_that_are_not_numbers(self):
+    for bad in (math.nan, math.inf, -math.inf):
+      for field in ("x", "y"):
+        for line in (1, 2):
+          # a lane was being drawn: it must not leave anything behind either
+          self.lane.update(model_msg(), 20.0)
+          model = model_msg()
+          getattr(model.laneLines[line], field)[5] = bad
+          self.lane.update(model, 20.0)
+          self._assert_idle()
+          self.assertEqual((False, False), (self.lane.left_line, self.lane.right_line))
+    self.lane.update(model_msg(), 20.0)
+    self.assertEqual((True, True), (self.lane.left_line, self.lane.right_line))
+    self.assertEqual(MAX_POINTS, self.lane.length)
+
   def test_centered_lane(self):
     self.lane.update(model_msg(), 10.0)
     length = round(6.74 + 0.862 * 10.0)
@@ -514,6 +529,18 @@ class TestDashObjects(unittest.TestCase):
     leads = leads_from_model(model, 20.0)
     # distance, lateral to the left, speed relative to the car's
     self.assertEqual([Lead(True, 30.0, -0.5, -2.0, 0.9), Lead(False, 40.0, 1.0, 5.0, 0.4), Lead()], leads)
+
+  def test_no_lead_from_values_that_are_not_numbers(self):
+    good = (30.0, 0.5, 18.0, 0.9)
+    for bad in (math.nan, math.inf, -math.inf):
+      for i in range(4):
+        model = model_msg(leads=[good[:i] + (bad,) + good[i + 1:], good])
+        leads = leads_from_model(model, 20.0)
+        self.assertEqual([Lead(), Lead(True, 30.0, -0.5, -2.0, 0.9), Lead()], leads, (bad, i))
+        # and the dash's frame can be made from them, whichever slot is due
+        for slot in range(3):
+          self.now += 0.02
+          self.objects.update(leads, slot, self.now)
 
   def test_lateral_scale_and_rotation(self):
     self.assertAlmostEqual(0.35 * 29.777 / 6.2926, lateral_scale(2.0), places=3)
@@ -1130,6 +1157,23 @@ class TestHondaCanfdLongMessages(CanfdLongCarTest):
       self.assertAlmostEqual(60.0, msg["LONG_DIST"], delta=0.2)
     for slot in range(2, 10):
       self.assertEqual({0}, {msg["OBJECT_ID"] for msg in slots[slot]}, slot)
+    self.assertEqual([], self.refused)
+
+  def test_model_values_that_are_not_numbers_draw_nothing(self):
+    self.speed = 20.0
+    self.model = model_msg(leads=[(30.0, -1.0, 20.0, 0.9)])
+    self._run(100)
+    # a lane line and the lead at a good probability, each with a value that is not a number
+    self.model = model_msg(leads=[(math.nan, -1.0, 20.0, 0.9)])
+    self.model.laneLines[1].y[3] = math.nan
+    self._run(100)
+    sent = self._run(200)
+    for msg in self._decoded(sent, "RADAR_LEAD", self.CAN.pt):
+      self.assertEqual((IDLE_POINTS, 0, 0), (msg["LANE_PATH_LENGTH"], msg["LEFT_LANE"], msg["RIGHT_LANE"]))
+    self.assertEqual({0}, {msg["OBJECT_ID"] for msg in self._decoded(sent, "HUD_OBJECTS", self.CAN.pt)})
+    # and everything else goes on
+    for name, rate in ACC_MSGS.items():
+      self.assertEqual(2 * rate, len(self._decoded(sent, name, self.CAN.pt)), name)
     self.assertEqual([], self.refused)
 
 
