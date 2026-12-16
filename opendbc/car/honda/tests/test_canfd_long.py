@@ -7,11 +7,12 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
+from opendbc.car.carlog import carlog
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.canfd_long import CAMERA_GONE_FRAMES, EXTENDED_SESSION, GAS_FACTOR, GAS_OFFSET, \
                                          GAS_STEP_MAX, RADAR_ADDR, RADAR_SILENT_FRAMES, RELAY_OPEN_CONTROL_FRAMES, STOP_TRANSMITTING, WIND_FACTOR, \
-                                         GasBrake, RadarStandIn, Tick, clear_radar_fault_codes
+                                         GasBrake, RadarStandIn, Tick, clear_radar_fault_codes, fault_code_name, log_radar_fault_codes
 from opendbc.car.honda.carstate import STARTUP_FAULT_FRAMES
 from opendbc.car.honda.dash_lane import DISTANCES, GAIN, HALF_LANE, IDLE_POINTS, MAX_POINTS, NO_POINT, POINTS, SLEW_STEP, DashLane
 from opendbc.car.honda.dash_objects import CAR as CAR_OBJECT, LEAD_HOLD_TIME, MAX_OBJECT_ID, CarIdentity, DashObjects, Lead, Smoother, \
@@ -25,6 +26,11 @@ SafetyModel = structs.CarParams.SafetyModel
 
 TESTER_PRESENT = b"\x02\x3E\x80\x00\x00\x00\x00\x00"
 CLEAR_FAULT_CODES = b"\x04\x14\xff\xff\xff\x00\x00\x00"  # every group of codes
+READ_FAULT_CODES = b"\x03\x19\x02\x0f\x00\x00\x00\x00"
+GO_AHEAD = b"\x30\x00\x0a\x00\x00\x00\x00\x00"         # for the rest of an answer that takes several frames
+# what the radar stores while it is silenced: no communication with eight other modules, each pending and confirmed
+LOST_COMMUNICATION = b"".join(bytes([0xC1, n, 0x00, 0x0C]) for n in (0x00, 0x01, 0x22, 0x29, 0x31, 0x46, 0x51, 0x55))
+LOST_COMMUNICATION_LOG = "the radar's fault codes: " + " ".join(f"U01{n}-00/0C" for n in ("00", "01", "22", "29", "31", "46", "51", "55"))
 RADAR_REPLY_ADDR = 0x18DAF1B0
 MUX_SEQUENCE = [*range(1, 11), *range(17, 27), *range(33, 43), *range(49, 59)]
 
@@ -112,30 +118,96 @@ class TestHondaCanfdLongParams(unittest.TestCase):
       self.assertEqual(1.5, CI.get_learned_values()[GAS_FACTOR])
 
 
-class TestClearFaultCodes(unittest.TestCase):
-  def _run(self, replies):
-    sent = []
+def fault_code_logs(logs):
+  return [record.getMessage() for record in logs.records if "fault codes" in record.getMessage()]
 
-    def can_send(msgs):
-      sent.extend((addr, bytes(dat), bus) for addr, dat, bus in msgs)
 
-    def can_recv(wait_for_one=False):
-      # the radar's reply to the last request, once
-      if sent and sent[-1][0] == RADAR_ADDR and sent[-1][1] in replies:
-        reply = replies.pop(sent[-1][1])
-        return [[SimpleNamespace(address=RADAR_REPLY_ADDR, dat=reply, src=0)]]
-      return [[]]
+class DiagnosticRadar:
+  """The radar's side of the diagnostic requests, answering as the 2026 Pilot's does"""
 
-    clear_radar_fault_codes(can_recv, can_send, 0)
-    return sent
+  def __init__(self, stored=b"", unanswered=()):
+    self.stored = stored            # four bytes per code
+    self.unanswered = unanswered    # the requests it gives no answer to, by their first byte
+    self.sent = []                  # every frame the car code sent
+    self.answers = []
+    self.rest = []
+
+  def can_send(self, msgs):
+    for addr, dat, bus in msgs:
+      self.sent.append((addr, bytes(dat), bus))
+      request = bytes(dat)[1:1 + dat[0]] if dat[0] < 8 else b""
+      if (addr, bytes(dat), bus) == (RADAR_ADDR, GO_AHEAD, 0):
+        self.answers += self.rest
+      elif (addr, bus) != (RADAR_ADDR, 0) or request[0] in self.unanswered:
+        continue
+      elif request == b"\x19\x02\x0f":
+        answer = b"\x59\x02\x0f" + self.stored
+        if len(answer) < 8:
+          self.answers.append(bytes([len(answer)]) + answer)
+        else:
+          self.answers.append(bytes([0x10, len(answer)]) + answer[:6])
+          self.rest = [bytes([0x21 + i // 7]) + answer[6 + i:13 + i] for i in range(0, len(answer) - 6, 7)]
+      elif request == b"\x10\x03":
+        self.answers.append(b"\x06\x50\x03\x00\x32\x01\xf4")
+      elif request == b"\x14\xff\xff\xff":
+        self.stored = b""
+        self.answers += [b"\x03\x7f\x14\x78", b"\x01\x54"]  # "wait", then done
+
+  def can_recv(self, wait_for_one=False):
+    answers, self.answers = self.answers, []
+    return [[SimpleNamespace(address=RADAR_REPLY_ADDR, dat=dat.ljust(8, b"\x55"), src=0) for dat in answers]]
+
+  def requests(self):
+    return [dat for _, dat, _ in self.sent]
+
+
+class TestRadarFaultCodes(unittest.TestCase):
+  def _log(self, radar):
+    with self.assertLogs(carlog, "WARNING") as logs:
+      answered = log_radar_fault_codes(radar.can_recv, radar.can_send, 0)
+    return answered, fault_code_logs(logs)
+
+  def _clear(self, radar):
+    with self.assertLogs(carlog, "WARNING") as logs:
+      clear_radar_fault_codes(radar.can_recv, radar.can_send, 0)
+    return fault_code_logs(logs)[-1]
+
+  def test_names(self):
+    for code, name in ((b"\xc1\x00\x00", "U0100-00"), (b"\xc4\x02\x68", "U0402-68"), (b"\x01\x71\x00", "P0171-00"),
+                       (b"\x51\x23\x4b", "C1123-4B"), (b"\xa2\x34\x15", "B2234-15")):
+      self.assertEqual(name, fault_code_name(code))
+
+  def test_the_stored_codes_are_written_to_the_log(self):
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    self.assertEqual((True, [LOST_COMMUNICATION_LOG]), self._log(radar))
+    self.assertEqual([READ_FAULT_CODES, GO_AHEAD], radar.requests())
+    self.assertEqual({(RADAR_ADDR, 0)}, {(addr, bus) for addr, _, bus in radar.sent})
+    self.assertEqual(LOST_COMMUNICATION, radar.stored)
+
+  def test_one_code_and_none(self):
+    self.assertEqual((True, ["the radar's fault codes: C1123-4B/2F"]), self._log(DiagnosticRadar(b"\x51\x23\x4b\x2f")))
+    self.assertEqual((True, ["the radar's fault codes: none"]), self._log(DiagnosticRadar()))
+
+  def test_no_answer_to_the_read(self):
+    radar = DiagnosticRadar(LOST_COMMUNICATION, unanswered=(0x19,))
+    self.assertEqual((False, ["the radar's fault codes were not read"]), self._log(radar))
+    self.assertEqual([READ_FAULT_CODES], radar.requests())
 
   def test_the_radar_and_no_other_module(self):
-    session, clear = EXTENDED_SESSION, CLEAR_FAULT_CODES
-    sent = self._run({session: b"\x06\x50\x03\x00\x32\x01\xf4\x00", clear: b"\x01\x54\x00\x00\x00\x00\x00\x00"})
-    self.assertEqual([(RADAR_ADDR, session, 0), (RADAR_ADDR, clear, 0)], sent)
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    self.assertEqual("the radar's fault codes are cleared", self._clear(radar))
+    self.assertEqual([(RADAR_ADDR, EXTENDED_SESSION, 0), (RADAR_ADDR, CLEAR_FAULT_CODES, 0)], radar.sent)
+    self.assertEqual(b"", radar.stored)
+
+  def test_no_answer_to_the_clearing(self):
+    radar = DiagnosticRadar(LOST_COMMUNICATION, unanswered=(0x14,))
+    self.assertEqual("the radar gave no answer to clearing its fault codes", self._clear(radar))
+    self.assertEqual([EXTENDED_SESSION, CLEAR_FAULT_CODES], radar.requests())
 
   def test_gives_up_without_a_reply(self):
-    self.assertEqual([(RADAR_ADDR, EXTENDED_SESSION, 0)] * 10, self._run({}))
+    radar = DiagnosticRadar(unanswered=(0x10,))
+    self.assertEqual("the radar's fault codes were not cleared", self._clear(radar))
+    self.assertEqual([EXTENDED_SESSION] * 10, radar.requests())
 
 
 class TestTick(unittest.TestCase):
@@ -834,8 +906,17 @@ class TestHondaCanfdLongStartUp(CanfdLongCarTest):
   def test_fault_codes_cleared_at_start_up(self):
     sent = []
     self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], lambda msgs: sent.extend(msgs))
-    # the radar is asked for a session to clear its own, and not to stop transmitting; nothing goes to any other module
-    self.assertEqual({(RADAR_ADDR, EXTENDED_SESSION, 0)}, {tuple(msg) for msg in sent})
+    # the radar is asked for its codes and, answered or not, for a session to clear them, and not to stop transmitting;
+    # nothing goes to any other module
+    self.assertEqual({(RADAR_ADDR, READ_FAULT_CODES, 0), (RADAR_ADDR, EXTENDED_SESSION, 0)}, {tuple(msg) for msg in sent})
+
+  def test_fault_codes_logged_before_they_are_cleared(self):
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    with self.assertLogs(carlog, "WARNING") as logs:
+      self.CI.init(self.CP, self.CP_SP, radar.can_recv, radar.can_send)
+    self.assertEqual([READ_FAULT_CODES, GO_AHEAD, EXTENDED_SESSION, CLEAR_FAULT_CODES], radar.requests())
+    self.assertEqual([LOST_COMMUNICATION_LOG, "clearing the radar's fault codes", "the radar's fault codes are cleared"],
+                     fault_code_logs(logs))
 
 
 class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):
@@ -861,6 +942,91 @@ class TestHondaCanfdLongStockCruise(HondaCarTest):
       sent = []
       self.CI.init(self.CP, self.CP_SP, lambda wait_for_one=False: [[]], sent.extend)
       self.assertEqual([], sent, car)
+
+
+class TestHondaCanfdStockCruiseFaultCodes(CanfdLongCarTest):
+  """A start with the car's own cruise, the panda in its diagnostic mode: what a drive under openpilot left in the radar"""
+  ALPHA_LONG = False
+
+  def _setup(self, car):
+    super()._setup(car)
+    self.held = (0, 0)  # the first bit of two bytes of the radar's once-a-second message
+    self.radar_flags = {}
+    self.camera_flags = {}
+
+  def _car_frames(self):
+    make = self.car_packer.make_can_msg
+    frames = super()._car_frames()
+    if self.frame % 100 == 0:
+      frames.append(make("BOSCH_SUPPLEMENTAL_CANFD", self.CAN.pt, {"SET_ME_X01": self.held[0], "SET_ME_X41": self.held[1]}))
+    if self.frame % 10 == 0:
+      frames.append(make("ACC_HUD", self.CAN.pt, self.radar_flags))
+      frames.append(make("LKAS_HUD", self.CAN.camera, self.camera_flags))
+    return frames
+
+  def _start_up(self, radar):
+    self._before_controls(150)
+    with self.assertLogs(carlog, "WARNING") as logs:
+      carlog.warning("start-up")
+      self.CI.init(self.CP, self.CP_SP, radar.can_recv, radar.can_send)
+    # the panda lets all of it through as it is
+    self.assertTrue(all(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)) for addr, dat, bus in radar.sent))
+    return fault_code_logs(logs)
+
+  def test_nothing_to_a_radar_that_reports_nothing(self):
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    self.assertEqual([], self._start_up(radar))
+    self.assertEqual([], radar.sent)
+
+  def test_codes_the_radar_holds_are_logged_and_cleared(self):
+    for held in ((1, 1), (1, 0), (0, 1), (0x41, 0x41)):
+      self._setup(self.CAR)
+      self.held = held
+      radar = DiagnosticRadar(LOST_COMMUNICATION)
+      logs = self._start_up(radar)
+      self.assertEqual([LOST_COMMUNICATION_LOG, "clearing the radar's fault codes", "the radar's fault codes are cleared"], logs)
+      self.assertEqual([READ_FAULT_CODES, GO_AHEAD, EXTENDED_SESSION, CLEAR_FAULT_CODES], radar.requests())
+      self.assertEqual({(RADAR_ADDR, self.CAN.pt)}, {(addr, bus) for addr, _, bus in radar.sent})
+      self.assertEqual(b"", radar.stored)
+
+  def test_other_bits_of_the_radars_message_are_not_the_sign(self):
+    self.held = (0xFE, 0xFE)
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    self.assertEqual([], self._start_up(radar))
+    self.assertEqual([], radar.sent)
+
+  def test_a_problem_the_radar_or_the_camera_reports(self):
+    for flags, name in (("radar_flags", "BRAKE_SYSTEM_ICON"), ("radar_flags", "ACC_PROBLEM"), ("radar_flags", "FCM_PROBLEM"),
+                        ("camera_flags", "LKAS_PROBLEM"), ("camera_flags", "RDM_PROBLEM")):
+      self._setup(self.CAR)
+      setattr(self, flags, {name: 1})
+      radar = DiagnosticRadar(b"\x51\x23\x4b\x2f")
+      logs = self._start_up(radar)
+      self.assertEqual(["the radar's fault codes: C1123-4B/2F", "clearing the radar's fault codes", "the radar's fault codes are cleared"],
+                       logs, name)
+      self.assertEqual([READ_FAULT_CODES, EXTENDED_SESSION, CLEAR_FAULT_CODES], radar.requests(), name)
+
+  def test_left_while_the_car_is_moving(self):
+    self.held = (1, 1)
+    self.speed = 0.5
+    radar = DiagnosticRadar(LOST_COMMUNICATION)
+    self.assertEqual(["the radar's fault codes are left: the car is moving"], self._start_up(radar))
+    self.assertEqual([], radar.sent)
+
+  def test_left_when_the_radar_gives_no_answer(self):
+    self.held = (1, 1)
+    radar = DiagnosticRadar(LOST_COMMUNICATION, unanswered=(0x19,))
+    self.assertEqual(["the radar's fault codes were not read"], self._start_up(radar))
+    self.assertEqual([READ_FAULT_CODES], radar.requests())
+    self.assertEqual(LOST_COMMUNICATION, radar.stored)
+
+  def test_every_canfd_honda(self):
+    for car in sorted(HONDA_BOSCH_CANFD):
+      self._setup(car)
+      self.held = (1, 1)
+      radar = DiagnosticRadar(LOST_COMMUNICATION)
+      self._start_up(radar)
+      self.assertEqual(b"", radar.stored, car)
 
 
 class TestHondaCanfdLongMessages(CanfdLongCarTest):
