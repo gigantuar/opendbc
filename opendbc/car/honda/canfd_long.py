@@ -191,6 +191,7 @@ class RadarStandIn:
   def __init__(self, packer, CAN, params):
     self.packer = packer
     self.CAN = CAN
+    self.params = params
     self.gas_brake = GasBrake(params)
     self.silence_frame = 0
     self.mux = 0
@@ -239,7 +240,7 @@ class RadarStandIn:
       msgs.append(hondacan.create_radar_hud_canfd(self.packer, self.CAN.pt, enabled, self.just_engaged_messages > 0))
       self.just_engaged_messages = max(self.just_engaged_messages - 1, 0)
     if watch.supplemental_tick:
-      msgs.append(hondacan.create_bosch_supplemental_canfd(self.packer, self.CAN.pt))
+      msgs.append(hondacan.create_bosch_supplemental_canfd(self.packer, self.CAN.pt, self.params.BOSCH_SUPPLEMENTAL_CANFD))
     if watch.path_tick:
       self.next_mux()
     if watch.lead_tick:

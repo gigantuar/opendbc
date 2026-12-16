@@ -254,10 +254,10 @@ def create_radar_hud_canfd(packer, bus, acc_on, just_engaged):
   return packer.make_can_msg("RADAR_HUD_CANFD", bus, values)
 
 
-def create_bosch_supplemental_canfd(packer, bus):
+def create_bosch_supplemental_canfd(packer, bus, content):
   values = {
-    'SET_ME_X01': 0x01,
-    'SET_ME_X41': 0x41,
+    'SET_ME_X01': content[0],
+    'SET_ME_X41': content[1],
   }
   return packer.make_can_msg("BOSCH_SUPPLEMENTAL_CANFD", bus, values)
 

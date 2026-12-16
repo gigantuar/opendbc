@@ -35,6 +35,9 @@ class CarControllerParams:
   BOSCH_GAS_LOOKUP_BP = [-0.2, 2.0]  # 2m/s^2
   BOSCH_GAS_LOOKUP_V = [0, 1600]
 
+  # the first and third byte of the radar's once-a-second message, sent in its place with openpilot longitudinal
+  BOSCH_SUPPLEMENTAL_CANFD = (0x01, 0x41)
+
   STEER_STEP = 1  # 100 Hz
   STEER_DELTA_UP = 3  # min/max in 0.33s for all Honda
   STEER_DELTA_DOWN = 3
@@ -64,6 +67,10 @@ class CarControllerParams:
       # alpha longitudinal pedal tuning: a wider range of gas commands, up to the most the panda lets through.
       # The 2026 Pilot's own cruise sends about 1000 per m/s^2 of pedal force, which is this table's slope
       self.BOSCH_GAS_LOOKUP_V = [0, 2000]
+
+    if CP.carFingerprint == CAR.HONDA_PILOT_4G_MMR:
+      # what the 2026 Pilot's radar sends while it holds no fault codes
+      self.BOSCH_SUPPLEMENTAL_CANFD = (0x00, 0x00)
 
 
 class HondaSafetyFlags(IntFlag):
