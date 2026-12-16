@@ -50,6 +50,23 @@ class CarInterfaceBaseSP:
   def torque_from_lateral_accel_in_torque_space(self) -> TorqueFromLateralAccelCallbackTypeTorqueSpace:
     return self.torque_from_lateral_accel_linear_in_torque_space
 
+  # Values the car code learns while driving, by the name each is saved under. The car code doesn't touch the settings
+  # store: openpilot hands in what it has saved after start-up, and saves what the car code reports from time to time.
+  def get_learned_values(self) -> dict[str, float]:
+    return {}
+
+  def set_learned_values(self, values: dict[str, float]) -> None:
+    pass
+
+  # Where openpilot has silenced the car's radar to control the speed, the cruise can be handed back to the radar
+  # during a drive, with the car parked. Reported as "" (not in progress), "waiting" (for the radar to transmit again)
+  # or "returned" (it does: openpilot sends nothing more in its place and has to be restarted).
+  def set_radar_hand_back(self, requested: bool) -> None:
+    pass
+
+  def get_radar_hand_back(self) -> str:
+    return ""
+
 
 class NanoFFModel:
   def __init__(self, weights_loc: str, platform: str):
