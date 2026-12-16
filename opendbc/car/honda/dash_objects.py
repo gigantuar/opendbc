@@ -55,12 +55,15 @@ def leads_from_model(model, v_ego: float) -> list[Lead]:
   """The model's three lead predictions: now, and 2 s and 4 s ahead. Most of the time all three are the same car"""
   leads = []
   for i in range(3):
-    if model is None or len(model.leadsV3) <= i or len(model.leadsV3[i].x) == 0:
-      leads.append(Lead())
-    else:
-      lead = model.leadsV3[i]
+    lead = Lead()
+    if model is not None and len(model.leadsV3) > i and len(model.leadsV3[i].x) > 0:
+      m = model.leadsV3[i]
       # the model's lateral is to the right
-      leads.append(Lead(bool(lead.prob >= LEAD_ON_PROB), float(lead.x[0]), -float(lead.y[0]), float(lead.v[0]) - v_ego, float(lead.prob)))
+      found = Lead(bool(m.prob >= LEAD_ON_PROB), float(m.x[0]), -float(m.y[0]), float(m.v[0]) - v_ego, float(m.prob))
+      # a prediction with a value that is not a number is no car
+      if all(math.isfinite(v) for v in (found.d_rel, found.y_rel, found.v_rel, found.prob)):
+        lead = found
+    leads.append(lead)
   return leads
 
 
