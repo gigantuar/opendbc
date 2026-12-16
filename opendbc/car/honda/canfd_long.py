@@ -8,12 +8,15 @@ stop transmitting (a standard diagnostic request) and openpilot sends those mess
 RadarWatch is the car state's part: what is on the bus. RadarStandIn is the controller's part, with GasBrake for the gas
 and brake commands. The lane and the cars the dash draws from the radar's messages are in dash_lane.py and
 dash_objects.py.
+
+The cruise can be handed back to the radar with the car parked: openpilot stops talking to the radar, goes on sending in
+its place, and stops for good when the radar transmits again.
 """
 import math
 
 import numpy as np
 
-from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, make_tester_present_msg, structs
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, DT_CTRL, make_tester_present_msg, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
@@ -39,6 +42,15 @@ RADAR_SILENT_FRAMES = 4
 CAMERA_GONE_FRAMES = 5
 # Where the camera was never seen on the car's side, the relay counts as open after this many frames of controls
 RELAY_OPEN_CONTROL_FRAMES = 50
+
+# the messages openpilot sends in the radar's place
+STAND_IN_MSGS = ("ACC_CONTROL", "ACC_CONTROL_ON", "ACC_HUD", "RADAR_HUD_CANFD", "BOSCH_SUPPLEMENTAL_CANFD", "RADAR_LEAD", "RADAR_LEAD2",
+                 "LANE_PATH", "HUD_OBJECTS")
+
+# handing the cruise back to the radar
+HAND_BACK_OFF = ""
+HAND_BACK_WAITING = "waiting"    # the radar is left to return, with openpilot still sending in its place
+HAND_BACK_RETURNED = "returned"  # the radar transmits again: nothing more is sent in its place or to it
 
 
 V_CRUISE_UNSET = 255  # km/h, what openpilot reports while it has no set speed
@@ -83,6 +95,7 @@ class RadarWatch:
     self._hud = Tick(9)
     self._path = Tick(1)
 
+    self.arrived: set[str] = set()  # the radar's messages that arrived in this step
     self.radar_transmitting = False
     self.camera_seen = False
     self.relay_open = False
@@ -93,7 +106,7 @@ class RadarWatch:
   def messages() -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
     """The messages to parse on the powertrain bus and on the radar's own bus"""
     # the radar's and the camera's are expected to stop, so they are not checked for being alive
-    pt = [("ACC_CONTROL", math.nan), ("STEERING_CONTROL", math.nan)]
+    pt = [(name, math.nan) for name in STAND_IN_MSGS] + [("STEERING_CONTROL", math.nan)]
     radar = [("RADAR_TIMING_1HZ", 0), ("RADAR_TIMING_10HZ", 0), ("RADAR_TIMING_50HZ", 0)]
     return pt, radar
 
@@ -106,7 +119,8 @@ class RadarWatch:
 
     # Until it has been quiet for a few frames the radar counts as transmitting, so that openpilot's messages never
     # overlap the radar's own
-    radar_arrived = len(cp.vl_all["ACC_CONTROL"]["COUNTER"]) > 0
+    self.arrived = {name for name in STAND_IN_MSGS if len(cp.vl_all[name]["COUNTER"]) > 0}
+    radar_arrived = "ACC_CONTROL" in self.arrived
     self._frames_without_radar = 0 if radar_arrived else self._frames_without_radar + 1
     self.radar_transmitting = self._frames_without_radar < RADAR_SILENT_FRAMES
 
@@ -180,6 +194,11 @@ class RadarStandIn:
 
   The camera sits behind the open relay and sees nothing openpilot sends to the car's side, so each stand-in message
   is built once and sent to both sides.
+
+  Handing the cruise back: asked for with the car parked, nothing more goes to the radar, which then returns by itself
+  within seconds. Each stand-in message is sent until the radar's own is seen. From the radar's first gas and brake
+  command on the panda lets nothing of openpilot's through, and openpilot has to be restarted. If the car leaves Park
+  or the request is withdrawn first, the radar is silenced again at once.
   """
 
   # From one request to the next while the radar goes on transmitting. The panda starts to check for a radar that still
@@ -200,20 +219,73 @@ class RadarStandIn:
     self.dash_lane = DashLane()
     self.dash_objects = DashObjects()
 
+    self.stand_in_addrs = {name: packer.dbc.name_to_msg[name].address for name in STAND_IN_MSGS}
+    self.silenced = False  # the radar is asked to be silent, or kept so: until it is back, openpilot is the cruise
+    self.hand_back = HAND_BACK_OFF
+    self.hand_back_requested = False
+    self.hand_back_began = False
+    self.hand_back_spent = False  # a request starts one hand-back: called off, it has to be made anew
+    self.hand_back_frames = 0  # since the radar was last left to return
+    self.silence_again = False
+    self.returned: set[int] = set()  # the addresses of the messages the radar sends itself again
+
+  def update_hand_back(self, parked: bool, watch: RadarWatch) -> None:
+    """Once per control step, before anything is sent. parked: in Park, with nothing of openpilot's engaged"""
+    if not self.hand_back_requested:
+      self.hand_back_spent = False
+    if self.hand_back == HAND_BACK_RETURNED:
+      return
+
+    wanted = self.hand_back_requested and parked
+    self.hand_back_frames += 1
+    if self.hand_back_began and watch.radar_transmitting:
+      carlog.warning(f"radar hand-back: the radar transmits again, {self.hand_back_frames * DT_CTRL:.2f} s after it was left to return")
+      self.hand_back = HAND_BACK_RETURNED
+      self.silenced = False
+      self.returned = set(self.stand_in_addrs.values())
+    elif self.hand_back == HAND_BACK_WAITING:
+      self.returned |= {self.stand_in_addrs[name] for name in watch.arrived}
+      if not wanted:
+        carlog.warning(f"radar hand-back: called off after {self.hand_back_frames * DT_CTRL:.2f} s, the radar is silenced again")
+        self.hand_back = HAND_BACK_OFF
+        self.hand_back_spent = True
+        self.returned = set()
+        self.silence_again = True
+        self.silence_frame = 0
+    elif wanted and not self.hand_back_spent and not watch.radar_transmitting:
+      carlog.warning("radar hand-back: the radar is left to return")
+      self.hand_back = HAND_BACK_WAITING
+      self.hand_back_began = True
+      self.hand_back_frames = 0
+
+  def without_returned(self, can_sends: list[CanData]) -> list[CanData]:
+    """Nothing in the place of a message the radar sends itself again"""
+    if not self.returned:
+      return can_sends
+    return [msg for msg in can_sends if msg[0] not in self.returned]
+
   def radar_requests(self, frame: int, watch: RadarWatch) -> list[CanData]:
-    if watch.radar_transmitting:
+    if self.hand_back != HAND_BACK_OFF:
+      return []
+
+    # after a hand-back that was called off the radar is not waited for: its session may have run out
+    if watch.radar_transmitting or self.silence_again:
       can_sends = []
       # a camera that was never seen on the car's side can't show the relay opening, as after a restart on the road
       if watch.relay_open or (not watch.camera_seen and frame >= RELAY_OPEN_CONTROL_FRAMES):
         # the session the request is only accepted in, then the request, again every 0.4 s until it is quiet
         if self.silence_frame % self.SILENCE_RETRY_FRAMES == 0:
           can_sends.append(CanData(RADAR_ADDR, EXTENDED_SESSION, self.CAN.pt))
+          # a radar that has gone on transmitting through three requests is the car's cruise, whatever is asked of it
+          self.silenced = self.silence_frame < 3 * self.SILENCE_RETRY_FRAMES
         elif self.silence_frame % self.SILENCE_RETRY_FRAMES == 5:
           can_sends.append(CanData(RADAR_ADDR, STOP_TRANSMITTING, self.CAN.pt))
+          self.silence_again = False
         self.silence_frame += 1
       return can_sends
 
     # the radar stays silent for as long as it hears from the tester
+    self.silenced = True
     if frame % 10 == 0:
       return [make_tester_present_msg(RADAR_ADDR, self.CAN.pt, suppress_response=True)]
     return []

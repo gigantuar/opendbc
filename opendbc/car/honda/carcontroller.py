@@ -181,6 +181,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     can_sends = []
 
     if radar_stand_in is not None:
+      parked = CS.out.gearShifter == structs.CarState.GearShifter.park and not CC.enabled and not CC.latActive
+      radar_stand_in.update_hand_back(parked, CS.radar_watch)
       # silences the radar, then keeps it silent and sends what the car misses without it
       can_sends.extend(radar_stand_in.radar_requests(self.frame, CS.radar_watch))
       if not CS.radar_watch.radar_transmitting:
@@ -316,6 +318,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if self.camera_buttons is not None:
       engaged = CC.enabled and not pcm_cancel_cmd and not CC.cruiseControl.resume
       can_sends.extend(self.camera_buttons.update(self.frame, CS, engaged))
+
+    if radar_stand_in is not None:
+      can_sends = radar_stand_in.without_returned(can_sends)
 
     new_actuators = actuators.as_builder()
     new_actuators.speed = self.speed
