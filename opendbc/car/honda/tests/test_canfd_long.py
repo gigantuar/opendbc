@@ -98,6 +98,15 @@ class TestHondaCanfdLongParams(unittest.TestCase):
       else:
         self.assertIs(CarControllerParams.BOSCH_GAS_LOOKUP_V, params.BOSCH_GAS_LOOKUP_V, car)
 
+  def test_supplemental_content(self):
+    # the 2026 Pilot's is its own radar's, and it is set for that car alone
+    for car in HONDA_BOSCH_CANFD:
+      params = CarControllerParams(self._params(car, True))
+      if car == CAR.HONDA_PILOT_4G_MMR:
+        self.assertEqual((0x00, 0x00), params.BOSCH_SUPPLEMENTAL_CANFD)
+      else:
+        self.assertEqual((0x01, 0x41), params.BOSCH_SUPPLEMENTAL_CANFD, car)
+
   def test_learned_values(self):
     car = CAR.HONDA_PILOT_4G_MMR
     for alpha_long in (False, True):
@@ -1073,7 +1082,7 @@ class TestHondaCanfdLongMessages(CanfdLongCarTest):
     for msg in self._decoded(sent, "RADAR_LEAD2", self.CAN.pt):
       self.assertEqual((0x88, 0x78, 0), (msg["SET_ME_X88"], msg["SET_ME_X78"], msg["LEAD_DISTANCE_MAYBE"]))
     for msg in self._decoded(sent, "BOSCH_SUPPLEMENTAL_CANFD", self.CAN.pt):
-      self.assertEqual((0x01, 0x41), (msg["SET_ME_X01"], msg["SET_ME_X41"]))
+      self.assertEqual((0x00, 0x00), (msg["SET_ME_X01"], msg["SET_ME_X41"]))
     for msg in self._decoded(sent, "ACC_CONTROL_ON", self.CAN.pt):
       self.assertEqual(0, msg["CONTROL_ON"])
 
@@ -1226,8 +1235,11 @@ class TestHondaCanfdLongEveryCar(CanfdLongCarTest):
       self._start()
       self._engage()
       # full acceleration: the gas command climbs to the top of this car's range, and the panda lets it through
-      acc = self._decoded(self._run(100, self._long(2.0, LongCtrlState.off)), "ACC_CONTROL", self.CAN.pt)
+      sent = self._run(100, self._long(2.0, LongCtrlState.off))
+      acc = self._decoded(sent, "ACC_CONTROL", self.CAN.pt)
       self.assertEqual(50, len(acc), car)
+      supplemental = self._decoded(sent, "BOSCH_SUPPLEMENTAL_CANFD", self.CAN.pt)
+      self.assertEqual([(0x01, 0x41)], [(msg["SET_ME_X01"], msg["SET_ME_X41"]) for msg in supplemental], car)
       gas_max = float(self.CI.CC.params.BOSCH_GAS_LOOKUP_V[1])
       self.assertEqual((gas_max, 2.0, 0), (acc[-1]["GAS_COMMAND"], acc[-1]["ACCEL_COMMAND"], acc[-1]["BRAKE_REQUEST"]), car)
       acc = self._decoded(self._run(100, self._long(-3.5, LongCtrlState.off)), "ACC_CONTROL", self.CAN.pt)
