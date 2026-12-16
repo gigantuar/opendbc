@@ -4,7 +4,7 @@ from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.honda.canfd_long import GasBrake, clear_radar_fault_codes, fault_codes_reported, log_radar_fault_codes
+from opendbc.car.honda.canfd_long import GasBrake, RadarStandIn, clear_radar_fault_codes, fault_codes_reported, log_radar_fault_codes
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
 from opendbc.car.honda.carcontroller import CarController
@@ -321,9 +321,22 @@ class CarInterface(CarInterfaceBase):
       disable_ecu(can_recv, can_send, bus=CanBus(CP).pt, addr=0x18DAB0F1, com_cont_req=communication_control)
 
   @property
+  def _radar_stand_in(self) -> RadarStandIn | None:
+    return self.CC.radar_stand_in if isinstance(self.CC, CarController) else None
+
+  @property
   def _gas_brake(self) -> GasBrake | None:
-    radar_stand_in = self.CC.radar_stand_in if isinstance(self.CC, CarController) else None
+    radar_stand_in = self._radar_stand_in
     return radar_stand_in.gas_brake if radar_stand_in is not None else None
+
+  def set_radar_hand_back(self, requested: bool) -> None:
+    radar_stand_in = self._radar_stand_in
+    if radar_stand_in is not None:
+      radar_stand_in.hand_back_requested = requested
+
+  def get_radar_hand_back(self) -> str:
+    radar_stand_in = self._radar_stand_in
+    return radar_stand_in.hand_back if radar_stand_in is not None else ""
 
   def get_learned_values(self) -> dict[str, float]:
     gas_brake = self._gas_brake

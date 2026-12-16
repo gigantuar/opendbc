@@ -960,6 +960,261 @@ class TestHondaCanfdLongStartUpEarlyTick(TestHondaCanfdLongStartUp):
   PANDA_TICK_FRAME = 0
 
 
+class TestHondaCanfdLongHandBack(CanfdLongCarTest):
+  """
+  The cruise handed back to the radar during a drive. The radar here transmits again a set time after the last
+  request it heard, as a radar does whose diagnostic session has run out.
+  """
+  PT_ADDRS = (*CanfdLongCarTest.PT_ADDRS, 0x1A3)  # with the gear message of an automatic
+  PARK, DRIVE = 1, 4
+
+  def _setup(self, car):
+    super()._setup(car)
+    self.gear = self.DRIVE
+    self.radar_returns_after = None  # frames after the last request it heard; None: never
+    self.radar_heard = 0
+    self.radar_deaf = False
+    self.radar_back = 0              # the frame of its first gas and brake command; 0: none yet
+    self.radar_early = {}            # a message the radar sends again this many frames before that
+    self.radar_first = {}            # the frame of the first of each
+
+  def _radar_hears(self, request):
+    if not self.radar_deaf:
+      self.radar_heard = self.frame - 1
+      super()._radar_hears(request)
+
+  def _car_frames(self):
+    silent_for = self.frame - self.radar_heard
+    wait = None if self.radar_transmitting else self.radar_returns_after
+    if wait is not None and silent_for >= wait:
+      self.radar_transmitting, self.radar_in_session = True, False
+    frames = super()._car_frames()
+    if self.radar_transmitting and not self.radar_back and self.radar_last_frame == self.frame and self.radar_returns_after is not None:
+      self.radar_back = self.frame
+
+    make, pt = self.car_packer.make_can_msg, self.CAN.pt
+    own = [make("GEARBOX_AUTO", pt, {"GEAR_SHIFTER": self.gear})]
+    for name, before in self.radar_early.items():
+      started = name in self.radar_first or (wait is not None and silent_for >= wait - before)
+      if started and self.frame % 10 == 0:
+        own.append(make(name, pt, {}))
+        self.radar_first.setdefault(name, self.frame)
+    for addr, dat, bus in own:
+      self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+    return frames + own
+
+  def _to_radar(self, sent):
+    return [(frame, dat) for frame, addr, dat, _ in sent if addr == RADAR_ADDR]
+
+  def _own(self, sent, *names):
+    addrs = {self._addr(name) for name in names}
+    return [frame for frame, addr, _, _ in sent if addr in addrs]
+
+  def _state(self):
+    return self.CI.get_radar_hand_back()
+
+  @staticmethod
+  def _logged(logs):
+    return [record.getMessage() for record in logs.records if record.getMessage().startswith("radar hand-back:")]
+
+  def _parked_and_asked(self, returns_after):
+    self._start()
+    self._run(200)
+    self.gear = self.PARK
+    self._run(20)
+    self.assertEqual("", self._state())
+    self.radar_returns_after = returns_after
+    self.CI.set_radar_hand_back(True)
+    return self.frame
+
+  def _assert_no_gap(self, sent, until=None):
+    acc = self._own(sent, "ACC_CONTROL")
+    self.assertEqual({2}, {b - a for a, b in zip(acc, acc[1:], strict=False)})
+    if until is not None:
+      self.assertTrue(1 <= until - acc[-1] <= 2)  # one normal period at most from openpilot's last to the radar's first
+    return acc
+
+  def _assert_handed_back(self, sent):
+    back = self.radar_back
+    self.assertGreater(back, 0)
+    self.assertEqual("returned", self._state())
+    self.assertTrue(self.safety.get_relay_malfunction())
+    # nothing in the radar's place from its first frame on, and the panda lets nothing else through either
+    self.assertEqual([], [frame for frame in self._own(sent, *ACC_MSGS, *DISPLAY_MSGS) if frame >= back])
+    self.assertEqual([], [frame for frame, _ in self._to_radar(sent) if frame >= back])
+    self.assertEqual([entry for entry in sent if entry[0] >= back], self.refused)
+
+  def test_handed_back_when_the_radar_returns(self):
+    for returns_after in (250, 500, 900):
+      with self.subTest(returns_after=returns_after):
+        self._setup(self.CAR)
+        asked = self._parked_and_asked(returns_after)
+        kept_silent = self.radar_heard
+        with self.assertLogs(carlog, "WARNING") as logs:
+          sent = self._run(returns_after + 150)
+
+        # nothing goes to the radar from the step it was asked in, so it returns by its own timer
+        self.assertEqual([], self._to_radar(sent))
+        self.assertTrue(0 <= self.radar_back - kept_silent - returns_after <= 1)
+        # openpilot's gas and brake command up to the radar's first, without a gap, and all let through
+        acc = self._assert_no_gap(sent, until=self.radar_back)
+        self.assertLessEqual(acc[0] - asked, 1)
+        self._assert_handed_back(sent)
+        self.assertEqual(["radar hand-back: the radar is left to return",
+                          f"radar hand-back: the radar transmits again, {(self.radar_back - asked) / 100:.2f} s after it was left to return"],
+                         self._logged(logs))
+
+        # and it stays that way, whatever is asked from then on
+        self.CI.set_radar_hand_back(False)
+        self.gear = self.DRIVE
+        later = self._run(300)
+        self.radar_transmitting, self.radar_returns_after = False, None  # even if the radar were to pause
+        later += self._run(300)
+        self.assertEqual("returned", self._state())
+        self.assertEqual([], self._to_radar(later) + self._own(later, *ACC_MSGS, *DISPLAY_MSGS))
+
+  def test_waits_for_as_long_as_the_radar_takes(self):
+    self._parked_and_asked(None)
+    sent = self._run(3000)
+    self.assertEqual("waiting", self._state())
+    self.assertEqual([], self._to_radar(sent))
+    self.assertEqual(1500, len(self._assert_no_gap(sent)))
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
+
+  def test_only_when_asked_and_parked(self):
+    engaged = structs.CarControl(enabled=True)
+    steering = structs.CarControl(latActive=True)
+    for asked, gear, CC in ((False, self.PARK, None), (True, self.DRIVE, None), (True, 2, None), (True, 3, None),
+                            (True, self.PARK, engaged), (True, self.PARK, steering)):
+      with self.subTest(asked=asked, gear=gear, CC=CC):
+        self._setup(self.CAR)
+        self._start()
+        self.radar_returns_after = 250
+        self.gear = gear
+        self.CI.set_radar_hand_back(asked)
+        sent = self._run(600, CC)
+        self.assertEqual("", self._state())
+        self.assertEqual([TESTER_PRESENT] * 60, [dat for _, dat in self._to_radar(sent)])
+        self.assertFalse(self.radar_transmitting)
+
+  def test_not_while_the_radar_still_transmits(self):
+    # asked before the radar has been silenced: the radar is silenced first, as at any start
+    self.gear = self.PARK
+    self.CI.set_radar_hand_back(True)
+    sent = self._run(100)
+    self.assertEqual("", self._state())
+    self._open_relay()
+    sent = self._run(20)
+    self.assertEqual([EXTENDED_SESSION, STOP_TRANSMITTING], [dat for _, dat in self._to_radar(sent)])
+    self.assertFalse(self.radar_transmitting)
+
+  def _assert_silenced_again(self, called_off, sent):
+    to_radar = self._to_radar(sent)
+    self.assertEqual([(called_off, EXTENDED_SESSION), (called_off + 5, STOP_TRANSMITTING)], to_radar[:2])
+    self.assertEqual({TESTER_PRESENT}, {dat for _, dat in to_radar[2:]})
+    self.assertEqual({10}, {b - a for (a, _), (b, _) in zip(to_radar[2:], to_radar[3:], strict=False)})
+    self.assertEqual("", self._state())
+    self.assertFalse(self.radar_transmitting)
+    self.assertEqual([], self.refused)
+    self.assertFalse(self.safety.get_relay_malfunction())
+
+  def test_called_off_when_the_car_leaves_park(self):
+    asked = self._parked_and_asked(500)
+    first = len(self.sent)
+    self._run(100)
+    self.assertEqual("waiting", self._state())
+    self.gear = self.DRIVE
+    left = self.frame
+    with self.assertLogs(carlog, "WARNING") as logs:
+      self._run(600)
+    # the radar is silenced again in the step the gear changed, without waiting to see it, and openpilot's commands never paused
+    sent = self.sent[first:]
+    self._assert_silenced_again(left, sent)
+    self._assert_no_gap(sent)
+    self.assertEqual([f"radar hand-back: called off after {(left - asked) / 100:.2f} s, the radar is silenced again"],
+                     self._logged(logs))
+
+    # back in Park the same request starts nothing: it has to be made anew
+    self.gear = self.PARK
+    later = self._run(300)
+    self.assertEqual("", self._state())
+    self.assertEqual(30, len(self._to_radar(later)))
+    self.CI.set_radar_hand_back(False)
+    self._run(1)
+    self.CI.set_radar_hand_back(True)
+    self._run(1)
+    self.assertEqual("waiting", self._state())
+
+  def test_called_off_when_the_request_is_withdrawn(self):
+    self._parked_and_asked(500)
+    first = len(self.sent)
+    self._run(100)
+    self.CI.set_radar_hand_back(False)
+    withdrawn = self.frame
+    self._run(600)
+    sent = self.sent[first:]
+    self._assert_silenced_again(withdrawn, sent)
+    self._assert_no_gap(sent)
+
+    # asked again, it starts again
+    self.CI.set_radar_hand_back(True)
+    sent = self._run(700)
+    self._assert_handed_back(sent)
+
+  def test_radar_that_returns_after_it_was_called_off(self):
+    # The radar misses the requests that should silence it again, or its first frame is quicker than they are: the
+    # panda lets nothing more through, and openpilot stops for good as after a hand-back
+    self._parked_and_asked(300)
+    self._run(100)
+    self.radar_deaf = True
+    self.gear = self.DRIVE
+    left = self.frame
+    with self.assertLogs(carlog, "WARNING") as logs:
+      sent = self._run(400)
+    self.assertEqual(["radar hand-back: called off after 1.00 s, the radar is silenced again",
+                      "radar hand-back: the radar transmits again, 2.90 s after it was left to return"], self._logged(logs))
+    self.assertEqual([(left, EXTENDED_SESSION), (left + 5, STOP_TRANSMITTING)], self._to_radar(sent)[:2])
+    self._assert_no_gap([entry for entry in sent if entry[0] < self.radar_back], until=self.radar_back)
+    self._assert_handed_back(sent)
+
+  def test_each_message_until_the_radars_own(self):
+    # the radar sends two of its display messages again before its gas and brake command: openpilot's stop with each
+    self._parked_and_asked(500)
+    self.radar_early = {"ACC_HUD": 60, "RADAR_HUD_CANFD": 30}
+    sent = self._run(650)
+    for name in self.radar_early:
+      own = self._own(sent, name)
+      self.assertGreater(len(own), 30)
+      self.assertEqual([], [frame for frame in own if frame >= self.radar_first[name]])
+      self.assertLess(self.radar_first[name], self.radar_back)
+    self.assertEqual(self.radar_first["ACC_HUD"] + 30, self.radar_first["RADAR_HUD_CANFD"])
+    # everything else goes on until the radar's gas and brake command
+    self._assert_no_gap(sent, until=self.radar_back)
+    for name in ("ACC_CONTROL_ON", "LANE_PATH", "HUD_OBJECTS"):
+      self.assertTrue(1 <= self.radar_back - self._own(sent, name)[-1] <= 2)
+    self._assert_handed_back(sent)
+
+  def test_messages_resume_when_called_off(self):
+    self._parked_and_asked(500)
+    self.radar_early = {"ACC_HUD": 60}
+    self._run(460)
+    self.assertTrue("ACC_HUD" in self.radar_first)
+    self.radar_early = {}
+    self.gear = self.DRIVE
+    sent = self._run(300)
+    self.assertEqual(30, len(self._own(sent, "ACC_HUD")))
+    self.assertEqual([], self.refused)
+
+
+class TestHondaCanfdHandBackOtherwise(HondaCarTest):
+  def test_nothing_with_the_cars_own_cruise(self):
+    self.CI.set_radar_hand_back(True)
+    sent = [msg for _ in range(300) for msg in self._step()[1]]
+    self.assertEqual("", self.CI.get_radar_hand_back())
+    self.assertEqual([], [msg for msg in sent if msg[0] == RADAR_ADDR])
+
+
 class TestHondaCanfdLongStockCruise(HondaCarTest):
   PT_ADDRS = (0x1BE,)
 

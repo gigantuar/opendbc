@@ -58,6 +58,15 @@ class CarInterfaceBaseSP:
   def set_learned_values(self, values: dict[str, float]) -> None:
     pass
 
+  # Where openpilot has silenced the car's radar to control the speed, the cruise can be handed back to the radar
+  # during a drive, with the car parked. Reported as "" (not in progress), "waiting" (for the radar to transmit again)
+  # or "returned" (it does: openpilot sends nothing more in its place and has to be restarted).
+  def set_radar_hand_back(self, requested: bool) -> None:
+    pass
+
+  def get_radar_hand_back(self) -> str:
+    return ""
+
 
 class NanoFFModel:
   def __init__(self, weights_loc: str, platform: str):

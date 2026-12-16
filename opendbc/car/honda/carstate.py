@@ -295,7 +295,7 @@ class CarState(CarStateBase, CarStateExt):
 
   def get_can_parsers(self, CP, CP_SP):
     pt_messages, radar_messages = RadarWatch.messages() if self.radar_watch is not None else ([], [])
-    if CP.flags & HondaFlags.BOSCH_CANFD:
+    if CP.flags & HondaFlags.BOSCH_CANFD and self.radar_watch is None:
       pt_messages.append(("BOSCH_SUPPLEMENTAL_CANFD", math.nan))  # the radar's, which stops while it is silenced
     parsers = {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
