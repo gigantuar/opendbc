@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 import numpy as np
-from opendbc.car import get_safety_config, structs, uds
+from opendbc.car import Bus, get_safety_config, structs, uds
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
-from opendbc.car.honda.canfd_long import GasBrake, clear_radar_fault_codes
+from opendbc.car.honda.canfd_long import GasBrake, clear_radar_fault_codes, fault_codes_reported, log_radar_fault_codes
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
 from opendbc.car.honda.carcontroller import CarController
@@ -291,11 +292,25 @@ class CarInterface(CarInterfaceBase):
 
     return ret
 
+  def init(self, CP, CP_SP, can_recv, can_send):
+    if CP.flags & HondaFlags.BOSCH_CANFD and not CP.openpilotLongitudinalControl:
+      # With the car's own cruise the radar is in use: what a drive under openpilot left in it is cleared only
+      # when it shows, and with the car standing
+      cp, cp_cam = self.can_parsers[Bus.pt], self.can_parsers[Bus.cam]
+      if fault_codes_reported(cp.vl["BOSCH_SUPPLEMENTAL_CANFD"], cp.vl["ACC_HUD"], cp_cam.vl["LKAS_HUD"]):
+        if not self.CS.out.standstill:
+          carlog.warning("the radar's fault codes are left: the car is moving")
+        elif log_radar_fault_codes(can_recv, can_send, CanBus(CP).pt):
+          clear_radar_fault_codes(can_recv, can_send, CanBus(CP).pt)
+    else:
+      self.radar_init(CP, CP_SP, can_recv, can_send)
+
   @staticmethod
-  def init(CP, CP_SP, can_recv, can_send, communication_control=None):
+  def radar_init(CP, CP_SP, can_recv, can_send, communication_control=None):
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
       if CP.flags & HondaFlags.BOSCH_CANFD and communication_control is None:
         # The radar is not silenced here but from the controller, once the panda lets openpilot's commands through
+        log_radar_fault_codes(can_recv, can_send, CanBus(CP).pt)
         clear_radar_fault_codes(can_recv, can_send, CanBus(CP).pt)
         return
 
@@ -323,4 +338,4 @@ class CarInterface(CarInterfaceBase):
   def deinit(CP, can_recv, can_send):
     communication_control = bytes([uds.SERVICE_TYPE.COMMUNICATION_CONTROL, 0x80 | uds.CONTROL_TYPE.ENABLE_RX_ENABLE_TX,
                                    uds.MESSAGE_TYPE.NORMAL_AND_NETWORK_MANAGEMENT])
-    CarInterface.init(CP, can_recv, can_send, communication_control)
+    CarInterface.radar_init(CP, can_recv, can_send, communication_control)
