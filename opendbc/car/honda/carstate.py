@@ -2,7 +2,7 @@ import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
@@ -17,6 +17,11 @@ ButtonType = structs.CarState.ButtonEvent.Type
 BUTTONS_DICT = {CruiseButtons.RES_ACCEL: ButtonType.accelCruise, CruiseButtons.DECEL_SET: ButtonType.decelCruise,
                 CruiseButtons.MAIN: ButtonType.mainCruise, CruiseButtons.CANCEL: ButtonType.cancel}
 SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, CruiseSettings.LKAS: ButtonType.lkas}
+
+
+# CAN FD: the car sends SCM_BUTTONS every 40 ms. After this long without one there is nothing current to copy to
+# the camera, so the copy stops instead of repeating an old frame.
+SCM_BUTTONS_FRESH_FRAMES = round(0.2 / DT_CTRL)
 
 
 class CarState(CarStateBase, CarStateExt):
@@ -42,6 +47,14 @@ class CarState(CarStateBase, CarStateExt):
     self.brake_switch_prev = False
     self.brake_switch_active = False
     self.low_speed_alert = False
+    self.steer_control_active = True
+
+    # CAN FD: what the car's SCM_BUTTONS carries besides the buttons, and whether one has arrived recently.
+    # Used for the frames openpilot sends in the car's place (see carcontroller)
+    self.scm_ambient_light: float | None = None
+    self.scm_ones_boh = 0
+    self.scm_buttons_age = SCM_BUTTONS_FRESH_FRAMES + 1  # control frames since the last one
+    self.scm_buttons_fresh = False
 
     self.dynamic_v_cruise_units = bool(self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_ALT_RADAR | HondaFlags.BOSCH_CANFD))
     self.cruise_setting = 0
@@ -71,6 +84,12 @@ class CarState(CarStateBase, CarStateExt):
     prev_cruise_setting = self.cruise_setting
     self.cruise_setting = cp.vl["SCM_BUTTONS"]["CRUISE_SETTING"]
     self.cruise_buttons = cp.vl["SCM_BUTTONS"]["CRUISE_BUTTONS"]
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      self.scm_ambient_light = cp.vl["SCM_BUTTONS"]["AMBIENT_LIGHT_MAYBE"]
+      self.scm_ones_boh = cp.vl["SCM_BUTTONS"]["ONES_BOH"]
+      arrived = len(cp.vl_all["SCM_BUTTONS"]["CRUISE_BUTTONS"]) > 0
+      self.scm_buttons_age = 0 if arrived else min(self.scm_buttons_age + 1, SCM_BUTTONS_FRESH_FRAMES + 1)
+      self.scm_buttons_fresh = self.scm_buttons_age <= SCM_BUTTONS_FRESH_FRAMES
 
     # used for car hud message
     # TODO: find CAR_SPEED for HONDA_ODYSSEY_TWN or use ACC_HUD w/ detection
@@ -111,6 +130,10 @@ class CarState(CarStateBase, CarStateExt):
       # NO_TORQUE_ALERT_2 can be caused by bump or steering nudge from driver
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
+
+    if self.CP.flags & HondaFlags.BOSCH_CANFD:
+      # whether the power steering is acting on the steering commands it receives
+      self.steer_control_active = bool(cp.vl["STEER_STATUS"]["STEER_CONTROL_ACTIVE"])
 
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
@@ -219,7 +242,7 @@ class CarState(CarStateBase, CarStateExt):
       ret.stockFcw = cp_cam.vl["BRAKE_COMMAND"]["FCW"] != 0
       self.acc_hud = cp_cam.vl["ACC_HUD"]
       self.stock_brake = cp_cam.vl["BRAKE_COMMAND"]
-    if self.CP.flags & HondaFlags.BOSCH_RADARLESS:
+    if self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD):
       self.lkas_hud = cp_cam.vl["LKAS_HUD"]
 
     if self.CP.flags & HondaFlags.HAS_BSM:
@@ -233,7 +256,7 @@ class CarState(CarStateBase, CarStateExt):
       *create_button_events(self.cruise_setting, prev_cruise_setting, SETTINGS_BUTTONS_DICT),
     ]
 
-    CarStateExt.update_ext(self, ret, can_parsers)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     return ret, ret_sp
 

@@ -171,7 +171,8 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
   return packer.make_can_msg("ACC_HUD", bus, acc_hud_values)
 
 
-def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes):
+def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available, alert_steer_required, lkas_hud, dashed_lanes,
+                    steer_maxed=False, state_change=True, steer_fault=False):
   commands = []
 
   lkas_hud_values = {
@@ -191,6 +192,15 @@ def create_lkas_hud(packer, bus, CP, hud_control, lat_active, steering_available
     # TODO: needed for Bosch CAN FD?
     if CP.flags & HondaFlags.BOSCH_RADARLESS:
       lkas_hud_values['LKAS_PROBLEM'] = lkas_hud['LKAS_PROBLEM']
+
+  if CP.flags & HondaFlags.BOSCH_CANFD:
+    # The dash shows lane keeping as switched on (dashed) and as steering (solid) separately, so the driver can see when
+    # it is on but not steering, which includes a steering command at its limit. Each change is announced by a pulse of
+    # LKAS_STATE_CHANGE instead of holding it high.
+    lkas_hud_values['SOLID_LANES'] = lat_active and not steer_maxed
+    lkas_hud_values['DASHED_LANES'] = dashed_lanes
+    lkas_hud_values['LKAS_STATE_CHANGE'] = state_change
+    lkas_hud_values['LKAS_PROBLEM'] = steer_fault
 
   if not (CP.flags & HondaFlags.BOSCH_EXT_HUD):
     lkas_hud_values['RDM_OFF'] = 1
@@ -224,14 +234,28 @@ def create_legacy_brake_command(packer, bus):
   return packer.make_can_msg("LEGACY_BRAKE_COMMAND", bus, {})
 
 
-def spam_buttons_command(packer, CAN, button_val, CP):
+def spam_buttons_command(packer, CAN, button_val, CP, ambient_light=None):
   values = {
     'CRUISE_BUTTONS': button_val,
     'CRUISE_SETTING': 0,
   }
+  if ambient_light is not None:
+    # CAN FD: the car's own frames carry this sensor value, so a frame sent among them repeats it
+    values['AMBIENT_LIGHT_MAYBE'] = ambient_light
   # send buttons to camera on radarless (camera does ACC) cars
   bus = CAN.camera if CP.flags & HondaFlags.BOSCH_RADARLESS else CAN.pt
   return packer.make_can_msg("SCM_BUTTONS", bus, values)
+
+
+def create_camera_buttons(packer, CAN, cruise_buttons, cruise_setting, ambient_light, ones_boh):
+  # CAN FD: openpilot's copy of the car's SCM_BUTTONS for the camera. It repeats everything the car sends
+  values = {
+    'CRUISE_BUTTONS': cruise_buttons,
+    'CRUISE_SETTING': cruise_setting,
+    'AMBIENT_LIGHT_MAYBE': ambient_light,
+    'ONES_BOH': ones_boh,
+  }
+  return packer.make_can_msg("SCM_BUTTONS", CAN.camera, values)
 
 
 def honda_checksum(address: int, sig, d: bytearray) -> int:
