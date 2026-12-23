@@ -72,9 +72,75 @@ static int HONDA_GET_INTERCEPTOR(const CANPacket_t *msg) {
   return (int)avg;
 }
 
+// CAN FD: SCM_BUTTONS for the camera
+//
+// The camera reads the steering wheel buttons from the car's SCM_BUTTONS, and its own lane keeping is switched by the
+// LKAS button. openpilot sends the camera (bus 2) its own copy of each SCM_BUTTONS with an LKAS press left out, so the
+// camera's lane keeping stays off, and the car's own frames are kept from the camera while those copies flow.
+//
+// What openpilot may send there: a frame that repeats one of the car's last two frames, with the LKAS press left
+// out. It can't press anything the driver isn't pressing. The one exception: while controls are allowed it may add an
+// LKAS press of its own, to switch the camera's lane keeping off if it was already on.
+
+// SCM_BUTTONS bytes 0-3, byte 0 in the highest bits
+static uint32_t honda_scm_buttons_bytes(const CANPacket_t *msg) {
+  return ((uint32_t)msg->data[0] << 24U) | ((uint32_t)msg->data[1] << 16U) | ((uint32_t)msg->data[2] << 8U) |
+         (uint32_t)msg->data[3];
+}
+
+// In that packing: CRUISE_BUTTONS, AMBIENT_LIGHT_MAYBE and ONES_BOH, which a copy repeats; CRUISE_SETTING, which it
+// repeats unless it is the LKAS button; and the bits no signal covers, which are 0 in the car's frames and stay 0.
+// COUNTER and CHECKSUM (byte 3, bits 5-0) are the copy's own.
+#define HONDA_BUTTONS_COPIED_BITS 0xE000FF80U
+#define HONDA_BUTTONS_SETTING_BITS 0x0C000000U
+#define HONDA_BUTTONS_UNNAMED_BITS 0x13FF0040U
+#define HONDA_BUTTONS_SETTING_SHIFT 26U
+#define HONDA_SETTING_LKAS 1U
+
+// The car sends SCM_BUTTONS every 40 ms. After 10 of those without one, its last frames no longer say what the
+// driver is pressing.
+#define HONDA_STOCK_BUTTONS_MAX_AGE 400000U  // us
+
+// How many of the car's SCM_BUTTONS stay blocked from the camera after one copy from openpilot
+#define HONDA_OP_BUTTONS_FRESH 10U
+
+static bool honda_is_buttons_copy_of(uint32_t copy, uint32_t stock, bool lkas_press_allowed) {
+  const uint32_t copy_setting = (copy & HONDA_BUTTONS_SETTING_BITS) >> HONDA_BUTTONS_SETTING_SHIFT;
+  const uint32_t stock_setting = (stock & HONDA_BUTTONS_SETTING_BITS) >> HONDA_BUTTONS_SETTING_SHIFT;
+  const uint32_t expected_setting = (stock_setting == HONDA_SETTING_LKAS) ? 0U : stock_setting;
+  const bool setting_ok = (copy_setting == expected_setting) || (lkas_press_allowed && (copy_setting == HONDA_SETTING_LKAS));
+  return (((copy ^ stock) & HONDA_BUTTONS_COPIED_BITS) == 0U) && ((copy & HONDA_BUTTONS_UNNAMED_BITS) == 0U) && setting_ok;
+}
+
+// The car's last two frames are forgotten once its SCM_BUTTONS have been silent for too long, so a button held in the
+// last one can't be repeated to the camera during the silence, or passed off afterwards as the frame before the
+// car's next. Checked with every message heard from the car and every copy offered, so that it doesn't take a copy
+// to notice the silence.
+static void honda_forget_stale_stock_buttons(void) {
+  if (safety_get_ts_elapsed(safety_ts, safety.honda_stock_buttons_ts) > HONDA_STOCK_BUTTONS_MAX_AGE) {
+    safety.honda_stock_buttons_valid = false;
+    safety.honda_stock_buttons_prev_valid = false;
+  }
+}
+
+// A copy of one of the car's last two frames: the copy can trail the car by one
+static bool honda_is_stock_buttons_copy(const CANPacket_t *msg, bool lkas_press_allowed) {
+  const uint32_t copy = honda_scm_buttons_bytes(msg);
+  honda_forget_stale_stock_buttons();
+  bool is_copy = safety.honda_stock_buttons_valid && honda_is_buttons_copy_of(copy, safety.honda_stock_buttons, lkas_press_allowed);
+  if (!is_copy && safety.honda_stock_buttons_prev_valid) {
+    is_copy = honda_is_buttons_copy_of(copy, safety.honda_stock_buttons_prev, lkas_press_allowed);
+  }
+  return is_copy;
+}
+
 static void honda_rx_hook(const CANPacket_t *msg) {
   const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) || ((safety_setup.honda_hw == HONDA_NIDEC) && !safety_setup.enable_gas_interceptor);
   unsigned int pt_bus = honda_get_pt_bus();
+
+  if (safety_setup.honda_bosch_canfd) {
+    honda_forget_stale_stock_buttons();
+  }
 
   // sample speed
   if (msg->addr == 0x158U) {
@@ -109,6 +175,19 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   // state machine to enter and exit controls for button enabling
   // 0x1A6 for the ILX, 0x296 for the Civic Touring
   if (msg_matches(msg, 0x1A6U, pt_bus) || msg_matches(msg, 0x296U, pt_bus)) {
+    // CAN FD: the car's frames are the clock that ends the block on them once openpilot's copies stop (see the fwd
+    // hook), and the last two are what a copy is checked against. Only their signal bits are kept.
+    if (safety_setup.honda_bosch_canfd && (msg->addr == 0x296U)) {
+      if (safety.honda_op_buttons_fresh > 0U) {
+        safety.honda_op_buttons_fresh--;
+      }
+      safety.honda_stock_buttons_prev = safety.honda_stock_buttons;
+      safety.honda_stock_buttons_prev_valid = safety.honda_stock_buttons_valid;
+      safety.honda_stock_buttons = honda_scm_buttons_bytes(msg) & (HONDA_BUTTONS_COPIED_BITS | HONDA_BUTTONS_SETTING_BITS);
+      safety.honda_stock_buttons_valid = true;
+      safety.honda_stock_buttons_ts = safety_ts;
+    }
+
     uint8_t button = (msg->data[0] & 0xE0U) >> 5;
 
     int cruise_setting = (msg->data[(msg->addr == 0x296U) ? 0U : 5U] & 0x0CU) >> 2U;
@@ -298,9 +377,26 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // CAN FD: SCM_BUTTONS to the camera must be a copy of the car's, and each copy let through keeps the car's own
+  // frames from the camera a little longer. A frame that isn't a copy doesn't, so the block ends by itself when
+  // openpilot stops sending or sends something stale.
+  if (safety_setup.honda_bosch_canfd && msg_matches(msg, 0x296U, 2U)) {
+    if (honda_is_stock_buttons_copy(msg, safety.controls_allowed)) {
+      safety.honda_op_buttons_fresh = HONDA_OP_BUTTONS_FRESH;
+    } else {
+      tx = false;
+    }
+  }
+
   // Only tester present ("\x02\x3E\x80\x00\x00\x00\x00\x00") allowed on diagnostics address
+  // CAN FD: the radar is silenced after this safety mode is set, not before, so the two requests that silence it are
+  // allowed too: the extended session it accepts the request in ("\x02\x10\x03"), and stop transmitting, with no
+  // reply ("\x03\x28\x83\x03"). Nothing that would make it transmit again
   if (msg->addr == 0x18DAB0F1U) {
-    if (GET_BYTES_64_LE(msg, 0, 8) != 0x0000000000803E02ULL) {
+    const uint64_t request = GET_BYTES_64_LE(msg, 0, 8);
+    const bool tester_present = request == 0x0000000000803E02ULL;
+    const bool silence_radar = (request == 0x0000000000031002ULL) || (request == 0x0000000003832803ULL);
+    if (!tester_present && !(safety_setup.honda_bosch_canfd && silence_radar)) {
       tx = false;
     }
   }
@@ -431,10 +527,38 @@ static safety_config honda_bosch_init(uint16_t param) {
     {0x30C, 0, 8, .check_relay = true},
   };
 
+  // 0x296 on bus 2 is openpilot's copy of SCM_BUTTONS for the camera
   static const CanMsg HONDA_CANFD_TX_MSGS[] = {
     {0xE4, 0, 5, .check_relay = true},
     {0x296, 0, 4, .check_relay = false},
+    {0x296, 2, 4, .check_relay = false},
     {0x33D, 0, 8, .check_relay = true},
+  };
+
+  // Bosch CAN FD w/ gas and brakes
+  // The radar is silenced and openpilot sends its messages in its place: gas and brake (0x1DF, 0x1EF) and the cruise
+  // display (0x30C) to the car, and the radar's other messages to the car and to the camera (bus 2), which no longer
+  // hears the radar. As on the other Bosch cars, 0x1DF is the one that shows the radar is still transmitting
+  static const CanMsg HONDA_CANFD_LONG_TX_MSGS[] = {
+    {0xE4, 0, 5, .check_relay = true},
+    {0x1DF, 0, 8, .check_relay = true},
+    {0x1EF, 0, 8, .check_relay = false},
+    {0x296, 2, 4, .check_relay = false},
+    {0x30C, 0, 8, .check_relay = false},
+    {0x33D, 0, 8, .check_relay = true},
+    {0x310, 0, 8, .check_relay = false},
+    {0x310, 2, 8, .check_relay = false},
+    {0x6CD5558, 0, 8, .check_relay = false},
+    {0x6CD5558, 2, 8, .check_relay = false},
+    {0x6CD5559, 0, 8, .check_relay = false},
+    {0x6CD5559, 2, 8, .check_relay = false},
+    {0xF31AA52, 0, 8, .check_relay = false},
+    {0xF31AA52, 2, 8, .check_relay = false},
+    {0xF31AA5C, 0, 8, .check_relay = false},
+    {0xF31AA5C, 2, 8, .check_relay = false},
+    {0x1A45AA4E, 0, 8, .check_relay = false},
+    {0x1A45AA4E, 2, 8, .check_relay = false},
+    {0x18DAB0F1, 0, 8, .check_relay = false},
   };
 
   const uint16_t HONDA_PARAM_ALT_BRAKE = 1;
@@ -495,7 +619,11 @@ static safety_config honda_bosch_init(uint16_t param) {
       SET_TX_MSGS(HONDA_RADARLESS_TX_MSGS, ret);
     }
   } else if (safety_setup.honda_bosch_canfd) {
-    SET_TX_MSGS(HONDA_CANFD_TX_MSGS, ret);
+    if (safety_setup.honda_bosch_long) {
+      SET_TX_MSGS(HONDA_CANFD_LONG_TX_MSGS, ret);
+    } else {
+      SET_TX_MSGS(HONDA_CANFD_TX_MSGS, ret);
+    }
   } else {
     if (safety_setup.honda_bosch_long) {
       SET_TX_MSGS(HONDA_BOSCH_LONG_TX_MSGS, ret);
@@ -528,10 +656,20 @@ static const safety_hooks honda_nidec_hooks = {
   .compute_checksum = honda_compute_checksum,
 };
 
+static bool honda_bosch_fwd_hook(int bus_num, int addr) {
+  // CAN FD: the car's SCM_BUTTONS are kept from the camera only while openpilot's copies of them are getting through.
+  // The camera needs the message, so when the copies stop, the car's own frames are forwarded again within 10 frames.
+  const bool stock_buttons = (safety.honda_op_buttons_fresh > 0U) && (addr == 0x296);
+  // CAN FD w/ gas and brakes: the radar's replies to openpilot's diagnostic requests are not for the camera
+  const bool radar_reply = safety_setup.honda_bosch_long && (addr == 0x18DAF1B0);
+  return safety_setup.honda_bosch_canfd && (bus_num == 0) && (stock_buttons || radar_reply);
+}
+
 static const safety_hooks honda_bosch_hooks = {
   .init = honda_bosch_init,
   .rx = honda_rx_hook,
   .tx = honda_tx_hook,
+  .fwd = honda_bosch_fwd_hook,
   .get_counter = honda_get_counter,
   .get_checksum = honda_get_checksum,
   .compute_checksum = honda_compute_checksum,
