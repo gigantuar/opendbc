@@ -4,7 +4,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.camera_buttons import CameraButtons
-from opendbc.car.honda.canfd_long import GAS_FACTOR, GAS_OFFSET, WIND_FACTOR, RadarStandIn
+from opendbc.car.honda.canfd_long import GAS_FACTOR, GAS_OFFSET, WIND_FACTOR, RadarStandIn, has_set_speed
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
 from opendbc.car.interfaces import CarControllerBase
 
@@ -144,7 +144,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       CS.long_active = bool(CC.longActive)
       CS.plan_accel = float(actuators.accel)
       # the set speed shows for as long as openpilot has one
-      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if 0 < CS.out.vCruise < 255 else 255
+      hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if has_set_speed(hud_control) else 255
       radar_stand_in.gas_brake.update(CC, CS, self.frame)
 
     if CC.longActive:
@@ -304,9 +304,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           if not self.CP_SP.enableGasInterceptor:
             self.gas = pcm_accel / self.params.NIDEC_GAS_MAX
 
-    # CAN FD: the radar's lane and cars for the dash, at the radar's timing
+    # CAN FD: the lane and the cars on the dash, at the radar's timing
     if radar_stand_in is not None and CS.radar_watch.path_tick and not CS.radar_watch.radar_transmitting:
-      can_sends.extend(radar_stand_in.dash_messages())
+      can_sends.extend(radar_stand_in.dash_messages(self.model, CS.out.vEgo, now_nanos * 1e-9))
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, self.packer, self.frame,

@@ -5,8 +5,9 @@ On these cars the radar runs the adaptive cruise. It sends the gas and brake com
 that the brake module, the camera and the dash expect to see. For openpilot to control the speed, it tells the radar to
 stop transmitting (a standard diagnostic request) and sends those messages in the radar's place, at the radar's timing.
 
-RadarWatch is the car state's part: what is on the bus. RadarStandIn is the controller's part, with GasBrake for the gas
-and brake commands.
+RadarWatch is the car state's part and tracks what is on the bus. RadarStandIn is the controller's part, with GasBrake
+for the gas and brake commands. The lane and the cars the dash draws from the radar's messages are in dash_lane.py and
+dash_objects.py.
 """
 import math
 
@@ -15,8 +16,11 @@ import numpy as np
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, make_tester_present_msg, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.carlog import carlog
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.dash_lane import DashLane
+from opendbc.car.honda.dash_objects import DashObjects, leads_from_model
 from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -36,12 +40,13 @@ CAMERA_GONE_FRAMES = 5
 # Where the camera was never seen on the car's side, the relay counts as open after this many frames of controls
 RELAY_OPEN_CONTROL_FRAMES = 50
 
-# The dash draws a lane from the radar's LANE_PATH: 40 points, the valid ones first, a 2047 for each of the rest. With no
-# lane to draw the radar sends six points on the car's center line, and RADAR_LEAD repeats the number
-LANE_POINTS = 40
-NO_LANE_POINTS = 6
-NO_POINT = 2047
-NO_LANE = [0] * NO_LANE_POINTS + [NO_POINT] * (LANE_POINTS - NO_LANE_POINTS)
+
+V_CRUISE_UNSET = 255  # km/h, what openpilot reports while it has no set speed
+
+
+def has_set_speed(hud_control) -> bool:
+  """Whether openpilot has a set speed. The dash shows it for as long as there is one, engaged or not"""
+  return 0 < hud_control.setSpeed * CV.MS_TO_KPH < V_CRUISE_UNSET - 0.5
 
 
 class Tick:
@@ -193,6 +198,8 @@ class RadarStandIn:
     self.mux = 0
     self.was_enabled = False
     self.just_engaged_messages = 0
+    self.dash_lane = DashLane()
+    self.dash_objects = DashObjects()
 
   def radar_requests(self, frame: int, watch: RadarWatch) -> list[CanData]:
     if watch.radar_transmitting:
@@ -239,13 +246,17 @@ class RadarStandIn:
     if watch.path_tick:
       self.next_mux()
     if watch.lead_tick:
-      msgs.extend(hondacan.create_radar_lead_canfd(self.packer, self.CAN.pt, watch.reference_counter, NO_LANE_POINTS, False, False))
+      lane = self.dash_lane
+      msgs.extend(hondacan.create_radar_lead_canfd(self.packer, self.CAN.pt, watch.reference_counter,
+                                                   lane.length, lane.left_line, lane.right_line))
     return [CanData(addr, dat, bus) for addr, dat, _ in msgs for bus in (self.CAN.pt, self.CAN.camera)]
 
-  def dash_messages(self) -> list[CanData]:
-    """One frame of the lane and one of the cars the dash draws, for the current multiplexer: no lane and no cars"""
-    msgs = [hondacan.create_lane_path(self.packer, self.CAN.pt, self.mux, NO_LANE),
-            hondacan.create_hud_object(self.packer, self.CAN.pt, self.mux)]
+  def dash_messages(self, model, v_ego: float, now: float) -> list[CanData]:
+    """One frame of the lane and one of the cars the dash draws, from the driving model, for the current multiplexer"""
+    self.dash_lane.update(model, v_ego)
+    hud_object = self.dash_objects.update(leads_from_model(model, v_ego), (self.mux - 1) % 16, now)
+    msgs = [hondacan.create_lane_path(self.packer, self.CAN.pt, self.mux, self.dash_lane.offsets),
+            hondacan.create_hud_object(self.packer, self.CAN.pt, self.mux, hud_object)]
     return msgs + [CanData(addr, dat, self.CAN.camera) for addr, dat, _ in msgs]
 
 
