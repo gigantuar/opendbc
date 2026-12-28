@@ -14,8 +14,10 @@ import numpy as np
 
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, make_tester_present_msg, structs
 from opendbc.car.can_definitions import CanData
+from opendbc.car.carlog import carlog
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import hondacan
+from opendbc.car.isotp_parallel_query import IsoTpParallelQuery
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -24,6 +26,7 @@ RADAR_ADDR = 0x18DAB0F1
 # diagnostic requests, as the single frames they fit in
 EXTENDED_SESSION = b'\x02\x10\x03\x00\x00\x00\x00\x00'
 STOP_TRANSMITTING = b'\x03\x28\x83\x03\x00\x00\x00\x00'  # communication control: stop receiving and sending, and send no reply
+READ_FAULT_CODES = b'\x19\x02\x0f'  # the codes that are failed, pending or confirmed
 
 # The radar sends ACC_CONTROL every 2 control frames. After this many frames without one it has stopped transmitting
 RADAR_SILENT_FRAMES = 4
@@ -109,6 +112,58 @@ class RadarWatch:
     self.camera_seen = self.camera_seen or camera_arrived
     self._frames_without_camera = 0 if camera_arrived else self._frames_without_camera + 1
     self.relay_open = self.camera_seen and self._frames_without_camera >= CAMERA_GONE_FRAMES
+
+
+def fault_codes_reported(supplemental, acc_hud, lkas_hud) -> bool:
+  """For the car's own cruise. True if the radar says it holds fault codes, or if the radar or the camera reports a problem"""
+  # the first bit of two bytes of the radar's once-a-second message is set for as long as it holds codes
+  return bool(int(supplemental["SET_ME_X01"]) & 1 or int(supplemental["SET_ME_X41"]) & 1 or
+              acc_hud["BRAKE_SYSTEM_ICON"] or acc_hud["ACC_PROBLEM"] or acc_hud["FCM_PROBLEM"] or
+              lkas_hud["LKAS_PROBLEM"] or lkas_hud["RDM_PROBLEM"])
+
+
+def fault_code_name(code: bytes) -> str:
+  return f"{'PCBU'[code[0] >> 6]}{code[0] & 0x3F:02X}{code[1]:02X}-{code[2]:02X}"
+
+
+def log_radar_fault_codes(can_recv, can_send, bus: int) -> bool:
+  """Writes the radar's stored fault codes to the log, each with its status byte. False if the radar gave no answer"""
+  try:
+    query = IsoTpParallelQuery(can_send, can_recv, bus, [(RADAR_ADDR, None)], [READ_FAULT_CODES], [b'\x59\x02'])
+    for dat in query.get_data(0.1).values():
+      # one byte, then four per code
+      codes = [f"{fault_code_name(dat[i:i + 3])}/{dat[i + 3]:02X}" for i in range(1, len(dat) - 3, 4)]
+      carlog.warning(f"the radar's fault codes: {' '.join(codes) or 'none'}")
+      return True
+  except Exception:
+    carlog.exception("exception while reading the radar's fault codes")
+  carlog.error("the radar's fault codes were not read")
+  return False
+
+
+def clear_radar_fault_codes(can_recv, can_send, bus: int) -> None:
+  """
+  Before a drive: clear the radar's own stored fault codes.
+
+  While it is silenced the radar receives nothing from the car either, and it stores fault codes for that. If they were
+  left to build up over drives, they could make the radar report a fault once it is back in use. No other module's codes
+  are touched.
+  """
+  carlog.warning("clearing the radar's fault codes")
+  for i in range(10):
+    try:
+      query = IsoTpParallelQuery(can_send, can_recv, bus, [(RADAR_ADDR, None)], [b'\x10\x03'], [b'\x50\x03'])
+      for _, _ in query.get_data(0.1).items():
+        query = IsoTpParallelQuery(can_send, can_recv, bus, [(RADAR_ADDR, None)], [b'\x14\xff\xff\xff'], [b'\x54'])
+        if query.get_data(0.1):
+          carlog.warning("the radar's fault codes are cleared")
+        else:
+          carlog.error("the radar gave no answer to clearing its fault codes")
+        return
+    except Exception:
+      carlog.exception("exception while clearing the radar's fault codes")
+    carlog.error(f"clearing the radar's fault codes: retry ({i + 1})")
+  carlog.error("the radar's fault codes were not cleared")
 
 
 class RadarStandIn:
